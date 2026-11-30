@@ -525,6 +525,9 @@ pub fn verify_range_proof(commitment: &PedersenCommitment, proof: &BulletproofRa
     let Some(commitment_point) = commitment.point() else {
         return false;
     };
+    if commitment_point == RistrettoPoint::default() {
+        return false;
+    }
     let low_commitment = CompressedRistretto(proof.lo_commitment);
     let high_commitment = CompressedRistretto(proof.hi_commitment);
     let (Some(low_point), Some(high_point)) =
@@ -532,11 +535,13 @@ pub fn verify_range_proof(commitment: &PedersenCommitment, proof: &BulletproofRa
     else {
         return false;
     };
+    if low_point == RistrettoPoint::default() || high_point == RistrettoPoint::default() {
+        return false;
+    }
     let weight = Scalar::from(1u128 << 64);
     if low_point + weight * high_point != commitment_point {
         return false;
     }
-
     let (Ok(low_proof), Ok(high_proof)) = (
         RangeProof::from_bytes(&proof.lo_proof_bytes),
         RangeProof::from_bytes(&proof.hi_proof_bytes),
@@ -891,6 +896,13 @@ pub fn verify_confidential_tx(
         if spent_images.contains(&input.key_image) || !seen_in_tx.insert(input.key_image) {
             return Err(PrivacyError::DuplicateKeyImage(input.key_image));
         }
+        //se bugar remover point_from_bytes e colocar o input.pseudo_commit direto
+        let Some(pseudo_point) = point_from_bytes(&input.pseudo_commitment.point) else {
+            return Err(PrivacyError::InvalidSigningData);
+        };
+        if pseudo_point == RistrettoPoint::default() {
+            return Err(PrivacyError::InvalidSigningData);
+        }
         sum_inputs = sum_inputs
             .checked_add(input.pseudo_commitment)
             .ok_or(PrivacyError::InvalidSigningData)?;
@@ -898,8 +910,16 @@ pub fn verify_confidential_tx(
 
     let mut sum_outputs = PedersenCommitment::zero();
     for (index, output) in tx.outputs.iter().enumerate() {
-        if point_from_bytes(&output.one_time_pub).is_none()
-            || point_from_bytes(&output.tx_ephemeral_pub).is_none()
+        let (Some(one_time_point), Some(ephemeral_point)) = (
+            point_from_bytes(&output.one_time_pub),
+            point_from_bytes(&output.tx_ephemeral_pub),
+        ) else {
+            return Err(PrivacyError::InvalidRangeProof {
+                output_index: index,
+            });
+        };
+        if one_time_point == RistrettoPoint::default()
+            || ephemeral_point == RistrettoPoint::default()
             || !verify_range_proof(&output.commitment, &output.range_proof)
         {
             return Err(PrivacyError::InvalidRangeProof {
@@ -1156,5 +1176,41 @@ mod tests {
             0
         )
         .is_ok());
+    }
+    #[test]
+    fn tampered_high_range_proof_and_zero_pseudo_commitment_are_rejected() {
+        let wallet = StealthWalletKeys::from_seed(&[0xC1; 32]);
+        let amount = 100u128;
+        let discount = 0u128;
+        let secret = Scalar::from(17u64);
+        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
+        let tx = build_confidential_tx(
+            vec![RingCtInput {
+                ring_members: ring.clone(),
+                pseudo_commitment: PedersenCommitment::commit(amount, 5),
+                key_image,
+            }],
+            &[5],
+            &[(wallet.public_address(), amount, [0x71; 32], 0)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0x72; 32]],
+            discount,
+        )
+        .unwrap();
+
+        let mut bad_hi = tx.clone();
+        bad_hi.outputs[0].range_proof.hi_proof_bytes[0] ^= 1;
+        assert!(matches!(
+            verify_confidential_tx(&bad_hi, &KeyImageSet::new(), 0),
+            Err(PrivacyError::InvalidRangeProof { output_index: 0 })
+        ));
+
+        let mut zero_pseudo = tx;
+        zero_pseudo.inputs[0].pseudo_commitment = PedersenCommitment::zero();
+        assert!(matches!(
+            verify_confidential_tx(&zero_pseudo, &KeyImageSet::new(), 0),
+            Err(PrivacyError::InvalidSigningData)
+        ));
     }
 }
