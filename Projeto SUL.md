@@ -89,7 +89,7 @@ $$\text{Cota}_{\text{defl, trim}} = 0,00125 \cdot M_{\text{início, trim}}$$
 
 $$Q_{\text{max, trim}} = E_{\text{mint, trim}} + \big(0,00125 \cdot M_{\text{início, trim}}\big)$$
 
-* A queima efetiva no trimestre ($Q_{\text{trim}}$), o excedente direcionado ao *pool* de **144 blocos** ($\text{Pool}_{144, \text{trim}}$) e a variação líquida da base ($\Delta M_{\text{trim}}$) seguem:
+* A queima efetiva no trimestre ($Q_{\text{trim}}$), o excedente direcionado ao pool de 144 blocos ($\text{Pool}_{144, \text{trim}}$) e a variação líquida da base ($\Delta M_{\text{trim}}$) seguem:
 
 $$Q_{\text{trim}} = \min(D_{\text{trim}},\; Q_{\text{max, trim}})$$
 
