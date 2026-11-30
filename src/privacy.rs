@@ -265,6 +265,14 @@ impl ValidOutputSet {
     pub fn commitment(&self, one_time_pub: &Key32) -> Option<&PedersenCommitment> {
         self.outputs.get(one_time_pub)
     }
+
+    pub fn set_commitment(&mut self, one_time_pub: &Key32, commitment: PedersenCommitment) -> bool {
+        if !self.outputs.contains_key(one_time_pub) {
+            return false;
+        }
+        self.outputs.insert(*one_time_pub, commitment);
+        true
+    }
 }
 
 pub fn verify_ring_members_in_chain(
@@ -272,10 +280,21 @@ pub fn verify_ring_members_in_chain(
     valid_outputs: &ValidOutputSet,
 ) -> Result<(), PrivacyError> {
     for inp in &tx.inputs {
+        let mut matched_commitment = false;
         for member in &inp.ring_members {
+            let stored_commitment = valid_outputs
+                .commitment(member)
+                .ok_or(PrivacyError::UnknownRingMember(*member))?;
+            if *stored_commitment == inp.pseudo_commitment {
+                matched_commitment = true;
+                break;
+            }
             if !valid_outputs.contains(member) {
                 return Err(PrivacyError::UnknownRingMember(*member));
             }
+        }
+        if !matched_commitment {
+            return Err(PrivacyError::InvalidSigningData);
         }
     }
     Ok(())
@@ -582,11 +601,17 @@ fn confidential_message(
     *h.finalize().as_bytes()
 }
 
-fn lsag_challenge(message: &Key32, left: &RistrettoPoint, right: &RistrettoPoint) -> Scalar {
+fn lsag_challenge(
+    message: &Key32,
+    pseudo_commitment: &Key32,
+    left: &RistrettoPoint,
+    right: &RistrettoPoint,
+) -> Scalar {
     hash_to_scalar(
         b"SUL_LSAG_CHALLENGE_V1",
         &[
             message,
+            pseudo_commitment,
             left.compress().as_bytes(),
             right.compress().as_bytes(),
         ],
@@ -625,6 +650,7 @@ fn sign_lsag(
     if ring_len < MIN_RING_SIZE || member_index >= ring_len {
         return Err(PrivacyError::InvalidSigningData);
     }
+    point_from_bytes(&input.pseudo_commitment.point).ok_or(PrivacyError::InvalidSigningData)?;
     let secret =
         scalar_from_canonical_bytes(secret_bytes).ok_or(PrivacyError::InvalidSigningData)?;
     let signer_public = public_key(&secret);
@@ -680,6 +706,7 @@ fn sign_lsag(
     let mut responses = vec![Scalar::ZERO; ring_len];
     challenges[next] = lsag_challenge(
         message,
+        &input.pseudo_commitment.point,
         &(alpha * RISTRETTO_BASEPOINT_POINT),
         &(alpha * hp[member_index]),
     );
@@ -696,7 +723,8 @@ fn sign_lsag(
             responses[index] * RISTRETTO_BASEPOINT_POINT + challenges[index] * ring_points[index];
         let right = responses[index] * hp[index] + challenges[index] * image;
         let next_index = (index + 1) % ring_len;
-        challenges[next_index] = lsag_challenge(message, &left, &right);
+        challenges[next_index] =
+            lsag_challenge(message, &input.pseudo_commitment.point, &left, &right);
         index = next_index;
     }
     responses[member_index] = alpha - challenges[member_index] * secret;
@@ -715,6 +743,9 @@ fn verify_lsag(input: &RingCtInput, message: &Key32, signature: &RingSignature) 
     let Some(mut challenge) = scalar_from_canonical_bytes(&signature.challenge_c0) else {
         return false;
     };
+    if point_from_bytes(&input.pseudo_commitment.point).is_none() {
+        return false;
+    }
     let Some(image) = point_from_bytes(&input.key_image) else {
         return false;
     };
@@ -751,7 +782,7 @@ fn verify_lsag(input: &RingCtInput, message: &Key32, signature: &RingSignature) 
         let left = responses[index] * RISTRETTO_BASEPOINT_POINT + challenge * ring_points[index];
         let hp = hash_to_point(b"SUL_LSAG_KEY_IMAGE_V1", &ring_points[index]);
         let right = responses[index] * hp + challenge * image;
-        challenge = lsag_challenge(message, &left, &right);
+        challenge = lsag_challenge(message, &input.pseudo_commitment.point, &left, &right);
     }
     challenge.to_bytes() == signature.challenge_c0
 }
@@ -1083,5 +1114,47 @@ mod tests {
             verify_confidential_tx(&small_ring, &KeyImageSet::new(), 0),
             Err(PrivacyError::RingTooSmall { .. })
         ));
+    }
+
+    #[test]
+    fn pseudo_commitment_must_match_at_least_one_ring_member_in_valid_outputs() {
+        let wallet = StealthWalletKeys::from_seed(&[0xB1; 32]);
+        let amount = 25u128;
+        let discount = 0u128;
+        let secret = Scalar::from(13u64);
+        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
+        let real_commitment = PedersenCommitment::commit(amount, 4);
+        let tx = build_confidential_tx(
+            vec![RingCtInput {
+                ring_members: ring.clone(),
+                pseudo_commitment: real_commitment,
+                key_image,
+            }],
+            &[4],
+            &[(wallet.public_address(), amount, [0x61; 32], 0)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0x62; 32]],
+            discount,
+        )
+        .unwrap();
+
+        let mut valid_outputs = ValidOutputSet::new();
+        for member in &ring {
+            valid_outputs.insert(*member, PedersenCommitment::zero());
+        }
+        assert!(matches!(
+            verify_confidential_tx_against_outputs(&tx, &KeyImageSet::new(), &valid_outputs, 0),
+            Err(PrivacyError::InvalidSigningData)
+        ));
+
+        valid_outputs.set_commitment(&ring[signer_index], real_commitment);
+        assert!(verify_confidential_tx_against_outputs(
+            &tx,
+            &KeyImageSet::new(),
+            &valid_outputs,
+            0
+        )
+        .is_ok());
     }
 }

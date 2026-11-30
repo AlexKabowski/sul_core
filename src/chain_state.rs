@@ -428,12 +428,25 @@ mod tests {
         assert!(!chain.spent_key_images.contains(&ki));
         assert!(chain.valid_outputs.is_empty());
 
-        for member in ring_for_registry {
+        //for member in &ring_for_registry {
+        //    assert!(chain
+        //        .valid_outputs
+        //        .insert(*member, PedersenCommitment::zero()));
+        //}
+        let real_pseudo_commitment = PedersenCommitment::commit(amount + discount, blind);
+        for (idx, member) in ring_for_registry.iter().enumerate() {
+            let commitment = if idx == 0 {
+                real_pseudo_commitment
+            } else {
+                PedersenCommitment::zero()
+            };
+            assert!(chain.valid_outputs.insert(*member, commitment));
             assert!(chain
                 .valid_outputs
-                .insert(member, PedersenCommitment::zero()));
+                .commitment(member)
+                .map(|c| *c == commitment)
+                .unwrap_or(false));
         }
-
         let report = chain
             .apply_hybrid_block(
                 None,
