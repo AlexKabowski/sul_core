@@ -42,8 +42,8 @@ Denax is engineered to overcome both arbitrary fiat inflation and the deflationa
 
 ## Documentation
 
-* **Litepaper (Executive Overview):** [`LITEPAPER.md`](./LITEPAPER.md) — High-level economic thesis and supply dynamics of Denax (`DNK`).
-* **Technical Whitepaper (Full Math & Rust Specs):** [`Projeto SUL.md`](./Projeto%20SUL.md) — Complete LaTeX equations, regime stress analysis, academic references, and `MonetaryState` specifications.
+* **Litepaper (Executive Overview):** [`Litepaper_pt-BR.md`](./LITEPAPER.md) — High-level economic thesis and supply dynamics of Denax (`DNK`).
+* **Technical Whitepaper (Full Math & Rust Specs):** [`Whitepaper_pt-BR.md`](./Projeto%20SUL.md) — Complete LaTeX equations, regime stress analysis, academic references, and `MonetaryState` specifications.
 
 ---
 
