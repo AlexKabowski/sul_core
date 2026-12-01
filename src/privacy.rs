@@ -15,14 +15,6 @@ pub type Key32 = [u8; 32];
 
 const RANGE_BITS: usize = 64;
 
-pub fn checked_commit_sum(commitments: &[PedersenCommitment]) -> Option<PedersenCommitment> {
-    let mut sum = PedersenCommitment::zero();
-    for commitment in commitments {
-        sum = sum.checked_add(*commitment)?;
-    }
-    Some(sum)
-}
-
 pub fn generator_h() -> RistrettoPoint {
     let mut uniform = [0u8; 64];
     let mut hasher = blake3::Hasher::new();
@@ -258,10 +250,6 @@ impl ValidOutputSet {
         self.outputs.is_empty()
     }
 
-    pub fn iter_outputs(&self) -> impl Iterator<Item = &Key32> {
-        self.outputs.keys()
-    }
-
     pub fn commitment(&self, one_time_pub: &Key32) -> Option<&PedersenCommitment> {
         self.outputs.get(one_time_pub)
     }
@@ -287,10 +275,6 @@ pub fn verify_ring_members_in_chain(
                 .ok_or(PrivacyError::UnknownRingMember(*member))?;
             if *stored_commitment == inp.pseudo_commitment {
                 matched_commitment = true;
-                break;
-            }
-            if !valid_outputs.contains(member) {
-                return Err(PrivacyError::UnknownRingMember(*member));
             }
         }
         if !matched_commitment {
@@ -403,10 +387,6 @@ impl KeyImageSet {
             return Err(PrivacyError::DuplicateKeyImage(image));
         }
         Ok(())
-    }
-
-    pub fn iter_spent(&self) -> impl Iterator<Item = &Key32> {
-        self.spent.iter()
     }
 }
 
@@ -820,6 +800,12 @@ pub fn build_confidential_tx(
         return Err(PrivacyError::InvalidSigningData);
     }
 
+    outputs_spec
+        .iter()
+        .try_fold(0u128, |total, (_, amount, _, _)| total.checked_add(*amount))
+        .and_then(|total| total.checked_add(discount_atomic))
+        .ok_or(PrivacyError::ArithmeticOverflow)?;
+
     let sum_input_blindings = input_blindings
         .iter()
         .fold(Scalar::ZERO, |sum, value| sum + scalar_from_u128(*value));
@@ -870,8 +856,9 @@ pub fn build_confidential_tx(
 /// Validates commitments, Bulletproof range proofs, and LSAG signatures.
 ///
 /// Because output values are confidential, consensus cannot verify the occupancy-adjusted
-/// minimum discount without an additional ZK proof. This validates the explicit discount cap
-/// and balance commitment, but not the minimum discount.
+/// minimum discount without an additional ZK proof. Until that proof exists, the current policy
+/// deliberately enforces only the explicit maximum discount and the homomorphic balance
+/// commitment; it does not enforce a minimum discount, regardless of `occupancy_ppm`.
 pub fn verify_confidential_tx(
     tx: &ConfidentialTx,
     spent_images: &KeyImageSet,
@@ -1182,6 +1169,54 @@ mod tests {
             0
         )
         .is_ok());
+
+        let mut tx_with_unknown_member = tx;
+        tx_with_unknown_member.inputs[0]
+            .ring_members
+            .push([0xA5; 32]);
+        assert!(matches!(
+            verify_confidential_tx_against_outputs(
+                &tx_with_unknown_member,
+                &KeyImageSet::new(),
+                &valid_outputs,
+                0
+            ),
+            Err(PrivacyError::UnknownRingMember(member)) if member == [0xA5; 32]
+        ));
+    }
+
+    #[test]
+    fn confidential_builder_reports_output_value_overflow_explicitly() {
+        let address = StealthWalletKeys::from_seed(&[0xB2; 32]).public_address();
+        let input = RingCtInput {
+            ring_members: Vec::new(),
+            pseudo_commitment: PedersenCommitment::zero(),
+            key_image: [0; 32],
+        };
+        let make_tx = |amounts: &[u128], discount| {
+            let outputs = amounts
+                .iter()
+                .map(|amount| (address.clone(), *amount, [0x01; 32], 0))
+                .collect::<Vec<_>>();
+            build_confidential_tx(
+                vec![input.clone()],
+                &[0],
+                &outputs,
+                &[0],
+                &[Scalar::ONE.to_bytes()],
+                &[[0x02; 32]],
+                discount,
+            )
+        };
+
+        assert_eq!(
+            make_tx(&[u128::MAX, 1], 0).unwrap_err(),
+            PrivacyError::ArithmeticOverflow
+        );
+        assert_eq!(
+            make_tx(&[u128::MAX], 1).unwrap_err(),
+            PrivacyError::ArithmeticOverflow
+        );
     }
     #[test]
     fn tampered_high_range_proof_and_zero_pseudo_commitment_are_rejected() {

@@ -260,7 +260,6 @@ impl<'a> NodeRpc<'a> {
             reward_recipient,
             txs,
         };
-        let block_hash = block.header.structural_digest();
         let report = match self.engine.submit_block(
             block.clone(),
             hasher,
@@ -275,18 +274,18 @@ impl<'a> NodeRpc<'a> {
         };
 
         if let Some(store) = self.store {
-            store.write_block(&block_hash, &block)?;
+            store.write_block(&report.block_hash, &block)?;
             store.save_engine_snapshot(self.engine)?;
         }
 
         let chainwork = self
             .engine
-            .stored_block_info(&block_hash)
+            .stored_block_info(&report.block_hash)
             .expect("successfully submitted block is stored")
             .chainwork;
         Ok((
             MinedBlock {
-                hash: block_hash,
+                hash: report.block_hash,
                 height,
                 chainwork,
                 transaction_count: report.transparent_applied + report.confidential_applied,
@@ -422,28 +421,31 @@ pub fn run_cli_args<H: RandomXHasher>(
                 Some(timestamp) => timestamp,
                 None => unix_timestamp()?,
             };
-            let mined = if let Some(max_attempts) = options.get("max-nonce-attempts") {
-                let max_attempts = max_attempts.parse::<u64>().map_err(|error| {
-                    RpcError::InvalidArgument(format!("invalid max nonce attempts: {error}"))
-                })?;
-                rpc.mine_block_with_limit(
-                    hasher,
-                    miner,
-                    timestamp,
-                    target,
-                    occupancy_ppm,
-                    max_attempts,
-                )?
-                .0
-            } else {
-                rpc.mine_block(miner, timestamp, target, occupancy_ppm, hasher)?
-            };
+            let max_attempts = options
+                .get("max-nonce-attempts")
+                .map(|value| {
+                    value.parse::<u64>().map_err(|error| {
+                        RpcError::InvalidArgument(format!("invalid max nonce attempts: {error}"))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(DEFAULT_MAX_NONCE_ATTEMPTS);
+            let (mined, report) = rpc.mine_block_with_limit(
+                hasher,
+                miner,
+                timestamp,
+                target,
+                occupancy_ppm,
+                max_attempts,
+            )?;
             Ok(format!(
-                "height={}\nhash={}\nchainwork={}\ntransactions={}",
+                "height={}\nhash={}\nchainwork={}\ntransactions={}\nblock_emission_atomic={}\nnew_supply_atomic={}",
                 mined.height,
                 hex_hash(&mined.hash),
                 mined.chainwork,
-                mined.transaction_count
+                mined.transaction_count,
+                report.summary.block_emission,
+                report.summary.new_supply
             ))
         }
         "snapshot" => {
@@ -607,17 +609,6 @@ fn take_data_directory(args: &[String]) -> Result<(Vec<String>, PathBuf), RpcErr
         command_args,
         data_directory.unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIRECTORY)),
     ))
-}
-
-fn transparent_tx_digest(from: &str, to: &str, amount_atomic: u128) -> Hash256 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"SUL_TRANSPARENT_TX_REQUEST_V1");
-    hasher.update(&(from.len() as u64).to_le_bytes());
-    hasher.update(from.as_bytes());
-    hasher.update(&(to.len() as u64).to_le_bytes());
-    hasher.update(to.as_bytes());
-    hasher.update(&amount_atomic.to_le_bytes());
-    *hasher.finalize().as_bytes()
 }
 
 fn format_sul(atomic_units: u128) -> String {

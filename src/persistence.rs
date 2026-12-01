@@ -43,7 +43,12 @@ impl fmt::Display for PersistenceError {
                 hex_hash(expected),
                 hex_hash(actual)
             ),
-            Self::CorruptedChecksum { .. } => write!(formatter, "BLAKE3 checksum mismatch"),
+            Self::CorruptedChecksum { expected, actual } => write!(
+                formatter,
+                "BLAKE3 checksum mismatch: expected {}, got {}",
+                hex_hash(expected),
+                hex_hash(actual)
+            ),
             Self::MissingFile(path) => write!(formatter, "missing file: {}", path.display()),
         }
     }

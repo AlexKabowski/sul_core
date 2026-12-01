@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::antispam::{
-    challenge_matches_anchor_window, verify_micro_pow, AntiSpamChallenge, AntiSpamError,
-};
+use crate::antispam::{challenge_matches_anchor_window, verify_micro_pow, AntiSpamChallenge};
 use crate::ledger::{Ledger, LedgerError, TransferTx};
 use crate::monetary::{BlockSummary, MonetaryError, MonetaryState};
 use crate::pow_randomx::{BlockHeader, ConsensusError, Hash256, RandomXHasher};
@@ -156,9 +154,7 @@ impl HybridChainState {
                         rejected_spam += 1;
                         continue;
                     }
-                    if let Err(AntiSpamError::InsufficientWork { .. }) =
-                        verify_micro_pow(challenge, *nonce)
-                    {
+                    if verify_micro_pow(challenge, *nonce).is_err() {
                         rejected_spam += 1;
                         continue;
                     }
@@ -186,9 +182,7 @@ impl HybridChainState {
                         rejected_spam += 1;
                         continue;
                     }
-                    if let Err(AntiSpamError::InsufficientWork { .. }) =
-                        verify_micro_pow(challenge, *nonce)
-                    {
+                    if verify_micro_pow(challenge, *nonce).is_err() {
                         rejected_spam += 1;
                         continue;
                     }

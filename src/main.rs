@@ -1,5 +1,4 @@
 mod antispam;
-mod block_pipeline;
 mod chain_engine;
 mod chain_state;
 mod ledger;

@@ -4,9 +4,8 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use crate::params::{
-    BLOCK_TIME_SECONDS, DIFFICULTY_RETARGET_WINDOW_BLOCKS, MAX_FUTURE_TIMESTAMP_DRIFT_SECONDS,
-    MAX_TARGET_ADJUST_DEN, MAX_TARGET_ADJUST_NUM, MIN_TARGET_ADJUST_DEN, MIN_TARGET_ADJUST_NUM,
-    RANDOMX_SEED_EPOCH_BLOCKS,
+    BLOCK_TIME_SECONDS, MAX_FUTURE_TIMESTAMP_DRIFT_SECONDS, MAX_TARGET_ADJUST_DEN,
+    MAX_TARGET_ADJUST_NUM, MIN_TARGET_ADJUST_DEN, MIN_TARGET_ADJUST_NUM, RANDOMX_SEED_EPOCH_BLOCKS,
 };
 
 /// Tamanho do digest e do alvo, em bytes (256 bits).
@@ -295,19 +294,6 @@ pub fn retarget_difficulty_with_window(
     } else {
         candidate
     }
-}
-
-pub fn retarget_difficulty(
-    current_target: &Hash256,
-    window_start_timestamp: u64,
-    window_end_timestamp: u64,
-) -> Hash256 {
-    retarget_difficulty_with_window(
-        current_target,
-        DIFFICULTY_RETARGET_WINDOW_BLOCKS,
-        window_start_timestamp,
-        window_end_timestamp,
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
