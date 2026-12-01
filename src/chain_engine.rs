@@ -908,23 +908,23 @@ mod tests {
         to: &str,
         amount_sul: u128,
         prev_block_hash: Hash32,
-        tag_byte: u8,
         occ: u128,
     ) -> HybridTx {
         let amount = amount_sul * ATOMIC_UNITS_PER_SUL;
+        let tx = TransferTx {
+            from: from.to_string(),
+            to: to.to_string(),
+            amount_atomic: amount,
+        };
         let ch = AntiSpamChallenge {
             prev_block_hash,
-            tx_digest: [tag_byte; 32],
+            tx_digest: tx.digest(),
             amount_atomic: amount,
             occupancy_ppm: occ,
         };
         let nonce = solve_micro_pow(&ch);
         HybridTx::Transparent {
-            tx: TransferTx {
-                from: from.to_string(),
-                to: to.to_string(),
-                amount_atomic: amount,
-            },
+            tx,
             challenge: ch,
             nonce,
         }
@@ -1158,7 +1158,6 @@ mod tests {
             "missing_receiver",
             1_000,
             genesis_hash,
-            0x11,
             occ,
         );
         let bad_merkle = compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork");

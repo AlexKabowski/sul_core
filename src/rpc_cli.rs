@@ -365,20 +365,26 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "occupancy must be at most {OCCUPANCY_SCALE} ppm"
                 )));
             }
+            let transfer = TransferTx {
+                from,
+                to,
+                amount_atomic,
+            };
             let challenge = AntiSpamChallenge {
                 prev_block_hash: rpc.engine.tip_hash().unwrap_or([0; 32]),
-                tx_digest: transparent_tx_digest(&from, &to, amount_atomic),
+                tx_digest: transfer.digest(),
                 amount_atomic,
                 occupancy_ppm,
             };
             let tx = HybridTx::Transparent {
-                tx: TransferTx {
-                    from,
-                    to,
-                    amount_atomic,
-                },
+                // tx: TransferTx {
+                //     from,
+                //     to,
+                //     amount_atomic,
+                // },
                 nonce: solve_micro_pow(&challenge),
                 challenge,
+                tx: transfer,
             };
             let digest = rpc.submit_tx(tx)?;
             rpc.persist_snapshot()?;
@@ -650,7 +656,7 @@ mod tests {
         };
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
-            tx_digest: transparent_tx_digest(&transfer.from, &transfer.to, transfer.amount_atomic),
+            tx_digest: transfer.digest(),
             amount_atomic: transfer.amount_atomic,
             occupancy_ppm,
         };

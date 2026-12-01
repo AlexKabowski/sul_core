@@ -6,6 +6,16 @@ pub type Hash32 = [u8; 32];
 pub const MIN_MICRO_POW_BITS: u32 = 8;
 pub const MAX_MICRO_POW_BITS: u32 = 20;
 
+impl AntiSpamChallenge {
+    pub fn matches_transaction_fields(
+        &self,
+        expected_tx_digest: Hash32,
+        expected_public_amount_atomic: u128,
+    ) -> bool {
+        self.tx_digest == expected_tx_digest && self.amount_atomic == expected_public_amount_atomic
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AntiSpamChallenge {
     pub prev_block_hash: Hash32,

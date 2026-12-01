@@ -11,6 +11,18 @@ pub struct TransferTx {
     pub amount_atomic: u128,
 }
 
+impl TransferTx {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(self.from.len() as u64).to_le_bytes());
+        hasher.update(self.from.as_bytes());
+        hasher.update(&(self.to.len() as u64).to_le_bytes());
+        hasher.update(self.to.as_bytes());
+        hasher.update(&self.amount_atomic.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerError {
     AccountNotFound(AccountId),

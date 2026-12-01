@@ -378,6 +378,12 @@ pub struct ConfidentialTx {
     pub signature: RingCtSignature,
 }
 
+impl ConfidentialTx {
+    pub fn digest(&self) -> Key32 {
+        confidential_message(&self.inputs, &self.outputs, self.discount_atomic)
+    }
+}
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct KeyImageSet {
     spent: HashSet<Key32>,

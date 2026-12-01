@@ -152,6 +152,10 @@ impl HybridChainState {
                         rejected_spam += 1;
                         continue;
                     }
+                    if !challenge.matches_transaction_fields(tx.digest(), tx.amount_atomic) {
+                        rejected_spam += 1;
+                        continue;
+                    }
                     if let Err(AntiSpamError::InsufficientWork { .. }) =
                         verify_micro_pow(challenge, *nonce)
                     {
@@ -175,6 +179,10 @@ impl HybridChainState {
                     nonce,
                 } => {
                     if !challenge_matches_anchor_window(challenge, anchor_hashes) {
+                        rejected_spam += 1;
+                        continue;
+                    }
+                    if !challenge.matches_transaction_fields(tx.digest(), tx.discount_atomic) {
                         rejected_spam += 1;
                         continue;
                     }
@@ -311,19 +319,20 @@ mod tests {
         let discount = MonetaryState::calculate_tx_discount(amount, occupancy_ppm);
         let prev_block_hash = [0u8; 32];
 
+        let transfer_tx = TransferTx {
+            from: "alice".to_string(),
+            to: "bob".to_string(),
+            amount_atomic: amount,
+        };
         let ch_ok = AntiSpamChallenge {
             prev_block_hash,
-            tx_digest: [0x11u8; 32],
+            tx_digest: transfer_tx.digest(),
             amount_atomic: amount,
             occupancy_ppm,
         };
         let nonce_ok = solve_micro_pow(&ch_ok);
         let t_tx = HybridTx::Transparent {
-            tx: TransferTx {
-                from: "alice".to_string(),
-                to: "bob".to_string(),
-                amount_atomic: amount,
-            },
+            tx: transfer_tx,
             challenge: ch_ok,
             nonce: nonce_ok,
         };
@@ -377,8 +386,8 @@ mod tests {
         let produced_outputs = c_tx.outputs.clone();
         let ch_conf = AntiSpamChallenge {
             prev_block_hash,
-            tx_digest: [0x33u8; 32],
-            amount_atomic: amount,
+            tx_digest: c_tx.digest(),
+            amount_atomic: discount,
             occupancy_ppm,
         };
         let nonce_conf = solve_micro_pow(&ch_conf);
