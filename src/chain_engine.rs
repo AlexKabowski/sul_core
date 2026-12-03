@@ -221,21 +221,26 @@ pub fn compute_merkle_root(txs: &[HybridTx]) -> Hash256 {
 }
 
 /// Commits both the transaction tree and reward recipient into the block header.
-pub fn compute_block_merkle_root(txs: &[HybridTx], reward_recipient: &str) -> Hash256 {
+pub fn compute_block_merkle_root(
+    txs: &[HybridTx],
+    reward_recipient: &str,
+    occupancy_ppm: u128,
+) -> Hash256 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"SUL_BLOCK_CONTENT_ROOT_V1");
     hasher.update(&(reward_recipient.len() as u64).to_le_bytes());
     hasher.update(reward_recipient.as_bytes());
+    hasher.update(&occupancy_ppm.to_le_bytes());
     hasher.update(&compute_merkle_root(txs));
     *hasher.finalize().as_bytes()
 }
 
 impl Block {
-    pub fn verify_merkle_root(&self) -> Result<(), ChainEngineError> {
+    pub fn verify_merkle_root(&self, occupancy_ppm: u128) -> Result<(), ChainEngineError> {
         if self.reward_recipient.trim().is_empty() {
             return Err(ChainEngineError::EmptyRewardRecipient);
         }
-        let actual = compute_block_merkle_root(&self.txs, &self.reward_recipient);
+        let actual = compute_block_merkle_root(&self.txs, &self.reward_recipient, occupancy_ppm);
         if actual != self.header.merkle_root {
             return Err(ChainEngineError::MerkleRootMismatch {
                 expected: self.header.merkle_root,
@@ -532,7 +537,7 @@ impl ChainEngine {
                 max: MAX_BLOCK_TXS,
             });
         }
-        block.verify_merkle_root()?;
+        block.verify_merkle_root(occupancy_ppm)?;
         let parent_node = if block.header.height == 0 {
             None
         } else {
@@ -601,7 +606,7 @@ impl ChainEngine {
             });
         }
 
-        block.verify_merkle_root()?;
+        block.verify_merkle_root(occupancy_ppm)?;
         let supplied_recipient = miner_id.into();
         if supplied_recipient != block.reward_recipient {
             return Err(ChainEngineError::RewardRecipientMismatch {
@@ -737,6 +742,11 @@ impl ChainEngine {
                 .get(h)
                 .ok_or_else(|| ChainEngineError::ReorgFailed("missing fork node".into()))?
                 .clone();
+            if let Err(err) = node.block.verify_merkle_root(node.occupancy_ppm) {
+                self.state = state_backup;
+                self.canonical_hashes = canon_backup;
+                return Err(err);
+            }
 
             match self.state.apply_hybrid_block(
                 prev_header_opt.as_ref(),
@@ -856,7 +866,7 @@ mod tests {
             version: 1,
             height: 0,
             prev_block_hash: [0; 32],
-            merkle_root: compute_block_merkle_root(&[], "alice"),
+            merkle_root: compute_block_merkle_root(&[], "alice", 500_000),
             timestamp: 1_700_000_000,
             difficulty_target: [0xFF; 32],
             nonce: 0,
@@ -867,7 +877,7 @@ mod tests {
             txs: Vec::new(),
         };
         assert!(matches!(
-            block.verify_merkle_root(),
+            block.verify_merkle_root(500_000),
             Err(ChainEngineError::MerkleRootMismatch { .. })
         ));
     }
@@ -937,7 +947,7 @@ mod tests {
             &seed,
             0,
             [0; 32],
-            compute_block_merkle_root(&[], "miner_genesis"),
+            compute_block_merkle_root(&[], "miner_genesis", occupancy),
             1_700_000_000,
             [0xFF; 32],
         );
@@ -959,7 +969,7 @@ mod tests {
                 version: 1,
                 height: 1,
                 prev_block_hash: genesis_hash,
-                merkle_root: compute_block_merkle_root(&[], "miner_wrong_target"),
+                merkle_root: compute_block_merkle_root(&[], "miner_wrong_target", occupancy),
                 timestamp: 1_700_000_120,
                 difficulty_target: [0x7F; 32],
                 nonce: 0,
@@ -979,7 +989,7 @@ mod tests {
                 version: 1,
                 height: 1,
                 prev_block_hash: genesis_hash,
-                merkle_root: compute_block_merkle_root(&[], "miner_mtp"),
+                merkle_root: compute_block_merkle_root(&[], "miner_mtp", occupancy),
                 timestamp: 1_700_000_000,
                 difficulty_target: [0xFF; 32],
                 nonce: 0,
@@ -1009,7 +1019,7 @@ mod tests {
             &genesis,
             0,
             [0u8; 32],
-            compute_block_merkle_root(&[], "miner_genesis"),
+            compute_block_merkle_root(&[], "miner_genesis", occ),
             1_700_000_000,
             [0xFF; 32],
         );
@@ -1031,7 +1041,7 @@ mod tests {
             &genesis,
             1,
             genesis_hash,
-            compute_block_merkle_root(&[], "miner_canonical"),
+            compute_block_merkle_root(&[], "miner_canonical", occ),
             1_700_000_120,
             target,
         );
@@ -1054,7 +1064,7 @@ mod tests {
             &genesis,
             1,
             genesis_hash,
-            compute_block_merkle_root(&[], "miner_fork"),
+            compute_block_merkle_root(&[], "miner_fork", occ),
             1_700_000_121,
             target,
         );
@@ -1079,6 +1089,7 @@ mod tests {
             fork_hash,
             1_700_000_241,
             "miner_fork_tip",
+            occ,
         );
         engine
             .submit_block(fork_tip, &hasher, "miner_fork_tip", occ)
@@ -1106,7 +1117,7 @@ mod tests {
             &genesis,
             0,
             [0u8; 32],
-            compute_block_merkle_root(&[], "miner_genesis"),
+            compute_block_merkle_root(&[], "miner_genesis", occ),
             1_700_000_000,
             [0xFF; 32],
         );
@@ -1128,7 +1139,7 @@ mod tests {
             &genesis,
             1,
             genesis_hash,
-            compute_block_merkle_root(&[], "miner_canonical"),
+            compute_block_merkle_root(&[], "miner_canonical", occ),
             1_700_000_120,
             target,
         );
@@ -1156,7 +1167,8 @@ mod tests {
             genesis_hash,
             occ,
         );
-        let bad_merkle = compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork");
+        let bad_merkle =
+            compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork", occ);
         let (bad_header, bad_hash) = mine_valid_header(
             &hasher,
             &genesis,
@@ -1186,6 +1198,7 @@ mod tests {
             bad_hash,
             1_700_000_241,
             "miner_bad_tip",
+            occ,
         );
         let result = engine.submit_block(bad_tip, &hasher, "miner_bad_tip", occ);
 
@@ -1206,6 +1219,7 @@ mod tests {
         height: u64,
         parent_hash: Hash256,
         timestamp: u64,
+        occupancy_ppm: u128,
     ) -> (Block, Hash256) {
         empty_block_for(
             hasher,
@@ -1214,6 +1228,7 @@ mod tests {
             parent_hash,
             timestamp,
             "miner",
+            occupancy_ppm,
         )
     }
 
@@ -1224,12 +1239,13 @@ mod tests {
         parent_hash: Hash256,
         timestamp: u64,
         reward_recipient: &str,
+        occupancy_ppm: u128,
     ) -> (Block, Hash256) {
         let mut header = BlockHeader {
             version: 1,
             height,
             prev_block_hash: parent_hash,
-            merkle_root: compute_block_merkle_root(&[], reward_recipient),
+            merkle_root: compute_block_merkle_root(&[], reward_recipient, occupancy_ppm),
             timestamp,
             difficulty_target: [0xFF; 32],
             nonce: 0,
@@ -1291,7 +1307,7 @@ mod tests {
                 version: 1,
                 height: 0,
                 prev_block_hash: [0; 32],
-                merkle_root: compute_block_merkle_root(&[], "miner"),
+                merkle_root: compute_block_merkle_root(&[], "miner", occupancy_ppm),
                 timestamp: 1_700_000_000,
                 difficulty_target: [0xFF; 32],
                 nonce: 0,
@@ -1316,19 +1332,31 @@ mod tests {
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(genesis_seed, 1_000, 125);
         let (genesis_block, genesis_hash) =
-            empty_block(&hasher, &genesis_seed, 0, [0; 32], 1_700_000_000);
+            empty_block(&hasher, &genesis_seed, 0, [0; 32], 1_700_000_000, 100_000);
         engine
             .submit_block(genesis_block, &hasher, "miner", 100_000)
             .unwrap();
 
-        let (canonical_child, _) =
-            empty_block(&hasher, &genesis_seed, 1, genesis_hash, 1_700_000_120);
+        let (canonical_child, _) = empty_block(
+            &hasher,
+            &genesis_seed,
+            1,
+            genesis_hash,
+            1_700_000_120,
+            200_000,
+        );
         engine
             .submit_block(canonical_child, &hasher, "miner", 200_000)
             .unwrap();
 
-        let (fork_child, fork_child_hash) =
-            empty_block(&hasher, &genesis_seed, 1, genesis_hash, 1_700_000_121);
+        let (fork_child, fork_child_hash) = empty_block(
+            &hasher,
+            &genesis_seed,
+            1,
+            genesis_hash,
+            1_700_000_121,
+            300_000,
+        );
         assert!(matches!(
             engine.submit_block(fork_child, &hasher, "miner", 300_000),
             Err(ChainEngineError::ReorgFailed(_))
@@ -1337,7 +1365,14 @@ mod tests {
         engine.state.monetary.quarter_start_supply = 2_000 * ATOMIC_UNITS_PER_SUL;
         engine.state.monetary.annual_emission_bps = 333;
 
-        let (fork_tip, _) = empty_block(&hasher, &genesis_seed, 2, fork_child_hash, 1_700_000_241);
+        let (fork_tip, _) = empty_block(
+            &hasher,
+            &genesis_seed,
+            2,
+            fork_child_hash,
+            1_700_000_241,
+            400_000,
+        );
         engine
             .submit_block(fork_tip, &hasher, "miner", 400_000)
             .unwrap();

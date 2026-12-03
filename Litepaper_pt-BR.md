@@ -68,5 +68,5 @@ Amortece aperto de liquidez                   Contém excesso de giro e inflaç�
 
 A Denax é um projeto de código aberto (*open-source*) e verificável. Para explorar as provas matemáticas completas, as referências acadêmicas e a implementação da estrutura `MonetaryState` em Rust, consulte o Whitepaper técnico no repositório oficial:
 
-* **Whitepaper Completo:** `Projeto SUL.md` (Arquitetura Monetária, Regras Algorítmicas e Fundamentos Econômicos)
+* **Whitepaper Completo:** `Whitepaper.md` (Arquitetura Monetária, Regras Algorítmicas e Fundamentos Econômicos)
 * **Motor do Protocolo:** Repositório `sul_core`

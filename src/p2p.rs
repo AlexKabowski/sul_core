@@ -1017,8 +1017,21 @@ mod tests {
     use crate::params::ATOMIC_UNITS_PER_SUL;
     use crate::pow_randomx::MockRandomXHasher;
 
-    fn empty_block(seed: &Hash256, height: u64, parent_hash: Hash256, timestamp: u64) -> Block {
-        empty_block_with_target(seed, height, parent_hash, timestamp, [0xFF; 32])
+    fn empty_block(
+        seed: &Hash256,
+        height: u64,
+        parent_hash: Hash256,
+        timestamp: u64,
+        occupancy_ppm: u128,
+    ) -> Block {
+        empty_block_with_target(
+            seed,
+            height,
+            parent_hash,
+            timestamp,
+            [0xFF; 32],
+            occupancy_ppm,
+        )
     }
 
     fn empty_block_with_target(
@@ -1027,12 +1040,13 @@ mod tests {
         parent_hash: Hash256,
         timestamp: u64,
         difficulty_target: Hash256,
+        occupancy_ppm: u128,
     ) -> Block {
         let mut header = BlockHeader {
             version: 1,
             height,
             prev_block_hash: parent_hash,
-            merkle_root: compute_block_merkle_root(&[], "miner"),
+            merkle_root: compute_block_merkle_root(&[], "miner", occupancy_ppm),
             timestamp,
             difficulty_target,
             nonce: 0,
@@ -1136,7 +1150,8 @@ mod tests {
     fn mesh_handshake_and_sync_fetch_blocks_in_chain_order() {
         let seed = [0xA1; 32];
         let network = [0xB2; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        // 1_700_000_000 is a fixed timestamp for test genesis blocks; 100_000 is the occupancy in ppm.
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let mut left_engine = ChainEngine::new(seed, 1_000, 125);
         let mut right_engine = ChainEngine::new(seed, 1_000, 125);
@@ -1147,7 +1162,7 @@ mod tests {
         right_engine
             .submit_block(genesis, &hasher, "miner", 100_000)
             .unwrap();
-        let child = empty_block(&seed, 1, genesis_hash, 1_700_000_120);
+        let child = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         left_engine
             .submit_block(child, &hasher, "miner", 200_000)
             .unwrap();
@@ -1181,7 +1196,7 @@ mod tests {
     fn mesh_sync_resolves_a_fork_by_chainwork_and_persists_the_new_tip() {
         let seed = [0xC1; 32];
         let network = [0xD2; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut left_engine = ChainEngine::new(seed, 1_000, 125);
@@ -1193,21 +1208,21 @@ mod tests {
             .submit_block(genesis, &hasher, "miner", 100_000)
             .unwrap();
 
-        let left_child = empty_block(&seed, 1, genesis_hash, 1_700_000_120);
+        let left_child = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         let left_child_hash = left_child.header.structural_digest();
         left_engine
             .submit_block(left_child, &hasher, "miner", 200_000)
             .unwrap();
         left_engine
             .submit_block(
-                empty_block(&seed, 2, left_child_hash, 1_700_000_240),
+                empty_block(&seed, 2, left_child_hash, 1_700_000_240, 300_000),
                 &hasher,
                 "miner",
                 300_000,
             )
             .unwrap();
 
-        let right_child = empty_block(&seed, 1, genesis_hash, 1_700_000_121);
+        let right_child = empty_block(&seed, 1, genesis_hash, 1_700_000_121, 400_000);
         right_engine
             .submit_block(right_child, &hasher, "miner", 400_000)
             .unwrap();
@@ -1255,7 +1270,7 @@ mod tests {
     fn mesh_paginates_sync_for_a_fork_longer_than_one_header_batch() {
         let seed = [0xE1; 32];
         let network = [0xF2; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
@@ -1279,8 +1294,14 @@ mod tests {
                     timestamp - 120,
                 );
             }
-            let block =
-                empty_block_with_target(&seed, height, remote_parent, timestamp, remote_target);
+            let block = empty_block_with_target(
+                &seed,
+                height,
+                remote_parent,
+                timestamp,
+                remote_target,
+                200_000,
+            );
             remote_parent = block.header.structural_digest();
             remote_engine
                 .submit_block(block, &hasher, "miner", 200_000)
@@ -1299,8 +1320,14 @@ mod tests {
                     timestamp - 120,
                 );
             }
-            let block =
-                empty_block_with_target(&seed, height, local_parent, timestamp, local_target);
+            let block = empty_block_with_target(
+                &seed,
+                height,
+                local_parent,
+                timestamp,
+                local_target,
+                300_000,
+            );
             local_parent = block.header.structural_digest();
             local_engine
                 .submit_block(block, &hasher, "miner", 300_000)
@@ -1336,7 +1363,7 @@ mod tests {
     fn sync_stages_partial_fork_without_changing_canonical_tip() {
         let seed = [0x71; 32];
         let network = [0x72; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
@@ -1347,14 +1374,14 @@ mod tests {
         local_engine
             .submit_block(genesis, &hasher, "miner", 100_000)
             .unwrap();
-        let first = empty_block(&seed, 1, genesis_hash, 1_700_000_120);
+        let first = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 100_000);
         let first_hash = first.header.structural_digest();
         remote_engine
             .submit_block(first, &hasher, "miner", 100_000)
             .unwrap();
         remote_engine
             .submit_block(
-                empty_block(&seed, 2, first_hash, 1_700_000_240),
+                empty_block(&seed, 2, first_hash, 1_700_000_240, 100_000),
                 &hasher,
                 "miner",
                 100_000,
@@ -1439,7 +1466,7 @@ mod tests {
     fn sync_rejects_header_batches_over_session_limits() {
         let seed = [0x81; 32];
         let network = [0x82; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
@@ -1470,7 +1497,7 @@ mod tests {
                     parent_hash: Some(genesis_hash),
                     chainwork: ChainWork::ZERO,
                     occupancy_ppm: 0,
-                    block: empty_block(&seed, 1, genesis_hash, 1_700_000_120),
+                    block: empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000),
                 })],
             ),
         ] {
@@ -1502,7 +1529,7 @@ mod tests {
     #[test]
     fn header_validation_rejects_invalid_median_time_and_target() {
         let seed = [0x91; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
@@ -1510,7 +1537,7 @@ mod tests {
             .submit_block(genesis, &hasher, "miner", 100_000)
             .unwrap();
 
-        let same_timestamp = empty_block(&seed, 1, genesis_hash, 1_700_000_000);
+        let same_timestamp = empty_block(&seed, 1, genesis_hash, 1_700_000_000, 200_000);
         let announcement = header_announcement(StoredBlockInfo {
             hash: same_timestamp.header.structural_digest(),
             parent_hash: Some(genesis_hash),
@@ -1525,7 +1552,7 @@ mod tests {
             )))
         ));
 
-        let mut wrong_target = empty_block(&seed, 1, genesis_hash, 1_700_000_120);
+        let mut wrong_target = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         wrong_target.header.difficulty_target = [0xFE; 32];
         let announcement = header_announcement(StoredBlockInfo {
             hash: wrong_target.header.structural_digest(),
@@ -1593,7 +1620,7 @@ mod tests {
     #[test]
     fn mesh_rejects_mismatched_networks_and_relays_valid_transactions_once() {
         let seed = [0xA1; 32];
-        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000);
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
         let hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut left_engine = ChainEngine::new(seed, 1_000, 125);

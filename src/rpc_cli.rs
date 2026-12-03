@@ -222,7 +222,7 @@ impl<'a> NodeRpc<'a> {
             version: 1,
             height,
             prev_block_hash,
-            merkle_root: compute_block_merkle_root(&txs, &reward_recipient),
+            merkle_root: compute_block_merkle_root(&txs, &reward_recipient, occupancy_ppm),
             timestamp,
             difficulty_target,
             nonce: 0,

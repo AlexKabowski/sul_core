@@ -289,7 +289,7 @@ mod tests {
                 version: 1,
                 height: 0,
                 prev_block_hash: [0; 32],
-                merkle_root: compute_block_merkle_root(&[], "alice"),
+                merkle_root: compute_block_merkle_root(&[], "alice", 250_000),
                 timestamp: 1_700_000_000,
                 difficulty_target: [0xFF; 32],
                 nonce: 0,
