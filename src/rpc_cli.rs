@@ -8,7 +8,7 @@ use crate::chain_engine::{
     compute_block_merkle_root, Block, ChainEngine, ChainEngineError, MAX_BLOCK_TXS,
 };
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridTx};
-use crate::ledger::TransferTx;
+use crate::ledger::{account_id_from_secret, parse_signing_key, TransferTx};
 use crate::monetary::OCCUPANCY_SCALE;
 use crate::params::ATOMIC_UNITS_PER_SUL;
 use crate::persistence::{DiskStore, PersistenceError};
@@ -138,6 +138,13 @@ impl<'a> NodeRpc<'a> {
     }
 
     pub fn submit_tx(&mut self, tx: HybridTx) -> Result<Hash256, RpcError> {
+        if let HybridTx::Transparent { tx, .. } = &tx {
+            if !tx.verify_authorization() {
+                return Err(RpcError::Chain(
+                    ChainEngineError::InvalidTransparentAuthorization,
+                ));
+            }
+        }
         if let HybridTx::Confidential {
             tx: confidential_tx,
             challenge,
@@ -354,7 +361,10 @@ pub fn run_cli_args<H: RandomXHasher>(
             ))
         }
         "send" => {
-            reject_unknown_options(&options, &["from", "to", "amount-sul", "occupancy-ppm"])?;
+            reject_unknown_options(
+                &options,
+                &["from", "to", "amount-sul", "occupancy-ppm", "secret-key"],
+            )?;
             let from = required_option(&options, "from")?.to_string();
             let to = required_option(&options, "to")?.to_string();
             let amount_atomic = parse_sul_amount(required_option(&options, "amount-sul")?)?;
@@ -364,11 +374,18 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "occupancy must be at most {OCCUPANCY_SCALE} ppm"
                 )));
             }
-            let transfer = TransferTx {
-                from,
-                to,
-                amount_atomic,
-            };
+            let secret_key = parse_signing_key(required_option(&options, "secret-key")?)
+                .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
+            if account_id_from_secret(&secret_key)
+                .map_err(|error| RpcError::InvalidArgument(error.to_string()))?
+                != from
+            {
+                return Err(RpcError::InvalidArgument(
+                    "--from does not match the supplied signing key".into(),
+                ));
+            }
+            let transfer = TransferTx::signed(&secret_key, to, amount_atomic)
+                .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
             let challenge = AntiSpamChallenge {
                 prev_block_hash: rpc.engine.tip_hash().unwrap_or([0; 32]),
                 tx_digest: transfer.digest(),
@@ -376,11 +393,6 @@ pub fn run_cli_args<H: RandomXHasher>(
                 occupancy_ppm,
             };
             let tx = HybridTx::Transparent {
-                // tx: TransferTx {
-                //     from,
-                //     to,
-                //     amount_atomic,
-                // },
                 nonce: solve_micro_pow(&challenge),
                 challenge,
                 tx: transfer,
@@ -574,7 +586,7 @@ fn parse_sul_amount(value: &str) -> Result<u128, RpcError> {
 }
 
 fn parse_hash(value: &str) -> Result<Hash256, RpcError> {
-    if value.len() != 64 {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RpcError::InvalidArgument(
             "target must contain exactly 64 hexadecimal characters".into(),
         ));
@@ -637,14 +649,11 @@ fn usage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::{test_account, test_signing_key, test_transfer};
     use crate::pow_randomx::{MockRandomXHasher, MAX_DIFFICULTY_TARGET};
 
     fn sample_tx(occupancy_ppm: u128) -> HybridTx {
-        let transfer = TransferTx {
-            from: "alice".into(),
-            to: "bob".into(),
-            amount_atomic: ATOMIC_UNITS_PER_SUL,
-        };
+        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: transfer.digest(),
@@ -661,22 +670,24 @@ mod tests {
     #[test]
     fn status_balance_and_cli_commands_report_typed_state() {
         let mut engine = ChainEngine::new([0xA1; 32], 1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
         engine
             .state
             .ledger
-            .set_balance("alice", ATOMIC_UNITS_PER_SUL * 7);
+            .set_balance(alice.clone(), ATOMIC_UNITS_PER_SUL * 7);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
 
         let status = rpc.status();
         assert_eq!(status.height, None);
         assert_eq!(status.mempool_len, 0);
-        assert_eq!(rpc.balance("alice").sul, "7.00000000");
+        assert_eq!(rpc.balance(&alice).sul, "7.00000000");
 
         let output = run_cli_args(&["status".into()], &mut rpc, &hasher).unwrap();
         assert!(output.contains("height=none"));
         let output = run_cli_args(
-            &["balance".into(), "--account".into(), "alice".into()],
+            &["balance".into(), "--account".into(), alice.clone()],
             &mut rpc,
             &hasher,
         )
@@ -686,11 +697,16 @@ mod tests {
             &[
                 "send".into(),
                 "--from".into(),
-                "alice".into(),
+                alice.clone(),
                 "--to".into(),
-                "bob".into(),
+                bob,
                 "--amount-sul".into(),
                 "0.1".into(),
+                "--secret-key".into(),
+                test_signing_key(1)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
             ],
             &mut rpc,
             &hasher,
@@ -703,14 +719,16 @@ mod tests {
     #[test]
     fn submits_and_mines_a_pending_transaction() {
         let mut engine = ChainEngine::new([0xA2; 32], 1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
         engine
             .state
             .ledger
-            .set_balance("alice", 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(alice.clone(), 5 * ATOMIC_UNITS_PER_SUL);
         engine
             .state
             .ledger
-            .set_balance("bob", 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(bob.clone(), 5 * ATOMIC_UNITS_PER_SUL);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
 
@@ -729,8 +747,8 @@ mod tests {
         assert_eq!(mined.height, 0);
         assert_eq!(mined.transaction_count, 1);
         assert_eq!(rpc.status().mempool_len, 0);
-        assert!(rpc.balance_atomic("alice") < 5 * ATOMIC_UNITS_PER_SUL);
-        assert!(rpc.balance_atomic("bob") > 5 * ATOMIC_UNITS_PER_SUL);
+        assert!(rpc.balance_atomic(&alice) < 5 * ATOMIC_UNITS_PER_SUL);
+        assert!(rpc.balance_atomic(&bob) > 5 * ATOMIC_UNITS_PER_SUL);
 
         let output = run_cli_args(
             &[
@@ -750,14 +768,16 @@ mod tests {
     #[test]
     fn failed_mining_restores_drained_mempool_transactions() {
         let mut engine = ChainEngine::new([0xA4; 32], 1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
         engine
             .state
             .ledger
-            .set_balance("alice", 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(alice, 5 * ATOMIC_UNITS_PER_SUL);
         engine
             .state
             .ledger
-            .set_balance("bob", 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(bob, 5 * ATOMIC_UNITS_PER_SUL);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
         rpc.submit_tx(sample_tx(DEFAULT_OCCUPANCY_PPM)).unwrap();
@@ -773,6 +793,34 @@ mod tests {
         assert!(matches!(result, Err(RpcError::MiningFailed(_))));
         assert_eq!(rpc.status().mempool_len, 1);
         assert_eq!(rpc.status().height, None);
+    }
+
+    #[test]
+    fn submit_tx_rejects_an_invalid_transparent_signature() {
+        let mut engine = ChainEngine::new([0xA5; 32], 1_000, 125);
+        let mut rpc = NodeRpc::new(&mut engine, None);
+        let HybridTx::Transparent {
+            tx,
+            challenge,
+            nonce,
+        } = sample_tx(DEFAULT_OCCUPANCY_PPM)
+        else {
+            unreachable!()
+        };
+        let mut invalid_tx = tx;
+        invalid_tx.signature.response[0] ^= 1;
+
+        assert!(matches!(
+            rpc.submit_tx(HybridTx::Transparent {
+                tx: invalid_tx,
+                challenge,
+                nonce,
+            }),
+            Err(RpcError::Chain(
+                ChainEngineError::InvalidTransparentAuthorization
+            ))
+        ));
+        assert_eq!(rpc.status().mempool_len, 0);
     }
 
     #[test]

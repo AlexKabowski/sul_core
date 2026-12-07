@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn fast_and_general_ledgers_match_for_valid_transactions() {
-        use crate::ledger::{Ledger, TransferTx};
+        use crate::ledger::Ledger;
 
         let population = 2;
         let account_balance = 100 * ATOMIC_UNITS_PER_SUL;
@@ -500,19 +500,21 @@ mod tests {
         fast.initialize_population(account_balance * u128::from(population), population);
 
         let mut general = Ledger::new();
-        general.set_balance("account_0", account_balance);
-        general.set_balance("account_1", account_balance);
+        let account_0 = crate::ledger::test_account(1);
+        let account_1 = crate::ledger::test_account(2);
+        general.set_balance(account_0.clone(), account_balance);
+        general.set_balance(account_1.clone(), account_balance);
         general.set_balance("miner", 0);
 
         let initial_supply_sul = account_balance * u128::from(population) / ATOMIC_UNITS_PER_SUL;
         let mut fast_state = MonetaryState::new(initial_supply_sul, INITIAL_EMISSION_BPS);
         let mut general_state = fast_state.clone();
         let txs = [(0, 1, 10 * ATOMIC_UNITS_PER_SUL)];
-        let general_txs = [TransferTx {
-            from: "account_0".to_string(),
-            to: "account_1".to_string(),
-            amount_atomic: 10 * ATOMIC_UNITS_PER_SUL,
-        }];
+        let general_txs = [crate::ledger::test_transfer(
+            1,
+            2,
+            10 * ATOMIC_UNITS_PER_SUL,
+        )];
         let occupancy_ppm = OCCUPANCY_SCALE * 85 / 100;
 
         let (fast_summary, _) = fast
@@ -524,8 +526,8 @@ mod tests {
 
         assert_eq!(fast_summary, general_summary);
         assert_eq!(fast_state, general_state);
-        assert_eq!(fast.balance_of(0).unwrap(), general.balance_of("account_0"));
-        assert_eq!(fast.balance_of(1).unwrap(), general.balance_of("account_1"));
+        assert_eq!(fast.balance_of(0).unwrap(), general.balance_of(&account_0));
+        assert_eq!(fast.balance_of(1).unwrap(), general.balance_of(&account_1));
         assert_eq!(
             fast.balance_of(fast.miner_id).unwrap(),
             general.balance_of("miner")

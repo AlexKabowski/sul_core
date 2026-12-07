@@ -11,8 +11,11 @@ impl AntiSpamChallenge {
         &self,
         expected_tx_digest: Hash32,
         expected_public_amount_atomic: u128,
+        expected_occupancy_ppm: u128,
     ) -> bool {
-        self.tx_digest == expected_tx_digest && self.amount_atomic == expected_public_amount_atomic
+        self.tx_digest == expected_tx_digest
+            && self.amount_atomic == expected_public_amount_atomic
+            && self.occupancy_ppm == expected_occupancy_ppm
     }
 }
 
@@ -26,6 +29,10 @@ pub struct AntiSpamChallenge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntiSpamError {
+    InvalidOccupancy {
+        actual: u128,
+        max: u128,
+    },
     InsufficientWork {
         required_bits: u32,
         actual_bits: u32,
@@ -82,6 +89,12 @@ pub fn challenge_matches_anchor_window(
 
 /// Checks whether the nonce meets the required transaction difficulty.
 pub fn verify_micro_pow(challenge: &AntiSpamChallenge, nonce: u64) -> Result<(), AntiSpamError> {
+    if challenge.occupancy_ppm > OCCUPANCY_SCALE {
+        return Err(AntiSpamError::InvalidOccupancy {
+            actual: challenge.occupancy_ppm,
+            max: OCCUPANCY_SCALE,
+        });
+    }
     let required_bits = required_difficulty_bits(challenge.amount_atomic, challenge.occupancy_ppm);
     let hash = compute_stamp_hash(challenge, nonce);
     let actual_bits = count_leading_zero_bits(&hash);
@@ -162,5 +175,33 @@ mod tests {
         };
 
         assert!(challenge_matches_anchor_window(&challenge, &recent));
+    }
+
+    #[test]
+    fn challenge_fields_include_block_occupancy() {
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [1; 32],
+            tx_digest: [2; 32],
+            amount_atomic: 3,
+            occupancy_ppm: OCCUPANCY_SCALE / 2,
+        };
+
+        assert!(challenge.matches_transaction_fields([2; 32], 3, OCCUPANCY_SCALE / 2));
+        assert!(!challenge.matches_transaction_fields([2; 32], 3, OCCUPANCY_SCALE));
+    }
+
+    #[test]
+    fn micro_pow_rejects_occupancy_above_scale() {
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: [1; 32],
+            amount_atomic: ATOMIC_UNITS_PER_SUL,
+            occupancy_ppm: OCCUPANCY_SCALE + 1,
+        };
+
+        assert!(matches!(
+            verify_micro_pow(&challenge, 0),
+            Err(AntiSpamError::InvalidOccupancy { .. })
+        ));
     }
 }

@@ -3,6 +3,7 @@ use std::fmt;
 
 use crate::antispam::{challenge_matches_anchor_window, verify_micro_pow, AntiSpamError, Hash32};
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridChainState, HybridTx};
+use crate::monetary::OCCUPANCY_SCALE;
 use crate::params::{
     ANTI_SPAM_ANCHOR_WINDOW_BLOCKS, DIFFICULTY_RETARGET_WINDOW_BLOCKS, MEDIAN_TIME_PAST_BLOCKS,
 };
@@ -58,12 +59,15 @@ pub struct StoredBlockInfo {
 pub enum ChainEngineError {
     MerkleRootMismatch { expected: Hash256, actual: Hash256 },
     EmptyRewardRecipient,
+    InvalidOccupancy { actual: u128, max: u128 },
+    InvalidTransparentAuthorization,
     RewardRecipientMismatch { supplied: String, committed: String },
     ChainWorkOverflow,
     TooManyTransactions { actual: usize, max: usize },
     MempoolFull { max: usize },
     DuplicateTx(Hash256),
     DuplicatePendingKeyImage(Key32),
+    InvalidTransactionFields,
     InvalidAnchorWindow,
     InsufficientMicroPow(AntiSpamError),
     Consensus(ConsensusError),
@@ -77,6 +81,15 @@ impl fmt::Display for ChainEngineError {
         match self {
             Self::MerkleRootMismatch { .. } => write!(f, "invalid merkle_root in block header"),
             Self::EmptyRewardRecipient => write!(f, "block reward recipient must not be empty"),
+            Self::InvalidOccupancy { actual, max } => {
+                write!(
+                    f,
+                    "block occupancy exceeds the allowed scale: {actual} > {max}"
+                )
+            }
+            Self::InvalidTransparentAuthorization => {
+                write!(f, "transparent transaction authorization is invalid")
+            }
             Self::RewardRecipientMismatch {
                 supplied,
                 committed,
@@ -92,6 +105,9 @@ impl fmt::Display for ChainEngineError {
             Self::DuplicateTx(_) => write!(f, "duplicate transaction in mempool"),
             Self::DuplicatePendingKeyImage(_) => {
                 write!(f, "key image already pending in mempool")
+            }
+            Self::InvalidTransactionFields => {
+                write!(f, "anti-spam challenge does not match the transaction")
             }
             Self::InvalidAnchorWindow => {
                 write!(f, "stamp prev_block_hash outside anchor window")
@@ -122,7 +138,7 @@ impl From<HybridChainError> for ChainEngineError {
 /// Calculates the canonical BLAKE3 digest of a hybrid transaction.
 pub fn hybrid_tx_digest(tx: &HybridTx) -> Hash256 {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"SUL_HYBRID_TX_V1");
+    hasher.update(b"SUL_HYBRID_TX_V2");
     match tx {
         HybridTx::Transparent {
             tx,
@@ -135,6 +151,8 @@ pub fn hybrid_tx_digest(tx: &HybridTx) -> Hash256 {
             hasher.update(&(tx.to.len() as u64).to_le_bytes());
             hasher.update(tx.to.as_bytes());
             hasher.update(&tx.amount_atomic.to_le_bytes());
+            hasher.update(&tx.signature.nonce);
+            hasher.update(&tx.signature.response);
             hasher.update(&challenge.prev_block_hash);
             hasher.update(&challenge.tx_digest);
             hasher.update(&challenge.amount_atomic.to_le_bytes());
@@ -151,8 +169,12 @@ pub fn hybrid_tx_digest(tx: &HybridTx) -> Hash256 {
             hasher.update(&(tx.inputs.len() as u64).to_le_bytes());
             for inp in &tx.inputs {
                 hasher.update(&(inp.ring_members.len() as u64).to_le_bytes());
+                hasher.update(&(inp.ring_commitments.len() as u64).to_le_bytes());
                 for member in &inp.ring_members {
                     hasher.update(member);
+                }
+                for commitment in &inp.ring_commitments {
+                    hasher.update(&commitment.point);
                 }
                 hasher.update(&inp.key_image);
                 hasher.update(&inp.pseudo_commitment.point);
@@ -176,7 +198,8 @@ pub fn hybrid_tx_digest(tx: &HybridTx) -> Hash256 {
                 hasher.update(&signature.challenge_c0);
                 hasher.update(&(signature.responses.len() as u64).to_le_bytes());
                 for response in &signature.responses {
-                    hasher.update(response);
+                    hasher.update(&response.spend);
+                    hasher.update(&response.commitment);
                 }
             }
             hasher.update(&challenge.prev_block_hash);
@@ -286,6 +309,27 @@ impl Mempool {
         let challenge = hybrid_tx_challenge(&tx).clone();
         let nonce = hybrid_tx_nonce(&tx);
         let key_images = hybrid_tx_key_images(&tx);
+
+        let fields_match = match &tx {
+            HybridTx::Transparent { tx, challenge, .. } => challenge.matches_transaction_fields(
+                tx.digest(),
+                tx.amount_atomic,
+                challenge.occupancy_ppm,
+            ),
+            HybridTx::Confidential { tx, challenge, .. } => challenge.matches_transaction_fields(
+                tx.digest(),
+                tx.discount_atomic,
+                challenge.occupancy_ppm,
+            ),
+        };
+        if !fields_match {
+            return Err(ChainEngineError::InvalidTransactionFields);
+        }
+        if let HybridTx::Transparent { tx, .. } = &tx {
+            if !tx.verify_authorization() {
+                return Err(ChainEngineError::InvalidTransparentAuthorization);
+            }
+        }
 
         if !recent_block_hashes.is_empty()
             && !challenge_matches_anchor_window(&challenge, recent_block_hashes)
@@ -531,6 +575,12 @@ impl ChainEngine {
         hasher: &H,
         occupancy_ppm: u128,
     ) -> Result<Hash256, ChainEngineError> {
+        if occupancy_ppm > OCCUPANCY_SCALE {
+            return Err(ChainEngineError::InvalidOccupancy {
+                actual: occupancy_ppm,
+                max: OCCUPANCY_SCALE,
+            });
+        }
         if block.txs.len() > MAX_BLOCK_TXS {
             return Err(ChainEngineError::TooManyTransactions {
                 actual: block.txs.len(),
@@ -599,6 +649,12 @@ impl ChainEngine {
         miner_id: impl Into<String>,
         occupancy_ppm: u128,
     ) -> Result<HybridBlockReport, ChainEngineError> {
+        if occupancy_ppm > OCCUPANCY_SCALE {
+            return Err(ChainEngineError::InvalidOccupancy {
+                actual: occupancy_ppm,
+                max: OCCUPANCY_SCALE,
+            });
+        }
         if block.txs.len() > MAX_BLOCK_TXS {
             return Err(ChainEngineError::TooManyTransactions {
                 actual: block.txs.len(),
@@ -855,7 +911,7 @@ impl ChainEngine {
 mod tests {
     use super::*;
     use crate::antispam::{solve_micro_pow, AntiSpamChallenge};
-    use crate::ledger::{LedgerError, TransferTx};
+    use crate::ledger::{test_account, test_transfer, LedgerError};
     use crate::monetary::{MonetaryState, OCCUPANCY_SCALE};
     use crate::params::ATOMIC_UNITS_PER_SUL;
     use crate::pow_randomx::MockRandomXHasher;
@@ -910,18 +966,14 @@ mod tests {
     }
 
     fn make_tx(
-        from: &str,
-        to: &str,
+        from: u64,
+        to: u64,
         amount_sul: u128,
         prev_block_hash: Hash32,
         occ: u128,
     ) -> HybridTx {
         let amount = amount_sul * ATOMIC_UNITS_PER_SUL;
-        let tx = TransferTx {
-            from: from.to_string(),
-            to: to.to_string(),
-            amount_atomic: amount,
-        };
+        let tx = test_transfer(from, to, amount);
         let ch = AntiSpamChallenge {
             prev_block_hash,
             tx_digest: tx.digest(),
@@ -1003,6 +1055,33 @@ mod tests {
                 ConsensusError::InvalidMedianTimePast { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn submit_and_stage_reject_occupancy_above_scale() {
+        let seed = [0xC2; 32];
+        let hasher = MockRandomXHasher;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+        let occupancy = OCCUPANCY_SCALE + 1;
+        let (block, _) = empty_block_for(
+            &hasher,
+            &seed,
+            0,
+            [0; 32],
+            1_700_000_000,
+            "miner",
+            occupancy,
+        );
+
+        assert!(matches!(
+            engine.submit_block(block.clone(), &hasher, "miner", occupancy),
+            Err(ChainEngineError::InvalidOccupancy { .. })
+        ));
+        assert!(matches!(
+            engine.stage_block(block, &hasher, occupancy),
+            Err(ChainEngineError::InvalidOccupancy { .. })
+        ));
+        assert_eq!(engine.tip_hash(), None);
     }
 
     #[test]
@@ -1160,13 +1239,7 @@ mod tests {
         let tip_before = engine.tip_hash();
         assert_eq!(tip_before, Some(canonical_hash));
 
-        let bad_tx = make_tx(
-            "missing_sender",
-            "missing_receiver",
-            1_000,
-            genesis_hash,
-            occ,
-        );
+        let bad_tx = make_tx(90, 91, 1_000, genesis_hash, occ);
         let bad_merkle =
             compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork", occ);
         let (bad_header, bad_hash) = mine_valid_header(
@@ -1269,11 +1342,7 @@ mod tests {
     #[test]
     fn hybrid_tx_digest_commits_to_antispam_challenge_fields() {
         let tx = HybridTx::Transparent {
-            tx: TransferTx {
-                from: "alice".to_string(),
-                to: "bob".to_string(),
-                amount_atomic: 1,
-            },
+            tx: test_transfer(1, 2, 1),
             challenge: AntiSpamChallenge {
                 prev_block_hash: [1; 32],
                 tx_digest: [2; 32],
@@ -1389,18 +1458,16 @@ mod tests {
     #[test]
     fn mempool_rejects_duplicate_tx_and_tracks_key_images() {
         let mut mempool = Mempool::new(2);
+        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0x11; 32],
+            tx_digest: transfer.digest(),
+            amount_atomic: ATOMIC_UNITS_PER_SUL,
+            occupancy_ppm: 500_000,
+        };
         let tx = HybridTx::Transparent {
-            tx: TransferTx {
-                from: "alice".to_string(),
-                to: "bob".to_string(),
-                amount_atomic: ATOMIC_UNITS_PER_SUL,
-            },
-            challenge: AntiSpamChallenge {
-                prev_block_hash: [0x11; 32],
-                tx_digest: [0x22; 32],
-                amount_atomic: ATOMIC_UNITS_PER_SUL,
-                occupancy_ppm: 500_000,
-            },
+            tx: transfer,
+            challenge,
             nonce: 0,
         };
         let nonce = solve_micro_pow(match &tx {
@@ -1429,14 +1496,15 @@ mod tests {
         let hasher = MockRandomXHasher;
         let occ = OCCUPANCY_SCALE / 2;
         let mut engine = ChainEngine::new(seed, 10_000_000, 125);
+        let bob = test_account(2);
+        let alice = test_account(1);
 
-        // Genesis credits "bob" on chain, so the account exists when reorganize_to replays from genesis.
         let (gen_hdr, gen_hash) = mine_valid_header(
             &hasher,
             &seed,
             0,
             [0; 32],
-            compute_block_merkle_root(&[], "bob", occ),
+            compute_block_merkle_root(&[], &bob, occ),
             1_700_000_000,
             [0xFF; 32],
         );
@@ -1444,20 +1512,21 @@ mod tests {
             .submit_block(
                 Block {
                     header: gen_hdr,
-                    reward_recipient: "bob".into(),
+                    reward_recipient: bob.clone(),
                     txs: Vec::new(),
                 },
                 &hasher,
-                "bob",
+                bob.clone(),
                 occ,
             )
             .unwrap();
 
-        // Height 1 credits "alice" through the block reward, which replay restores.
         let (pre_blk, pre_hash) =
-            empty_block_for(&hasher, &seed, 1, gen_hash, 1_700_000_120, "alice", occ);
-        engine.submit_block(pre_blk, &hasher, "alice", occ).unwrap();
-        let alice_reward = engine.state.ledger.balance_of("alice");
+            empty_block_for(&hasher, &seed, 1, gen_hash, 1_700_000_120, &alice, occ);
+        engine
+            .submit_block(pre_blk, &hasher, alice.clone(), occ)
+            .unwrap();
+        let alice_reward = engine.state.ledger.balance_of(&alice);
         let transfer_amount_atomic = alice_reward / 2;
         let transfer_discount = MonetaryState::calculate_tx_discount(transfer_amount_atomic, occ);
         assert!(transfer_amount_atomic > 0);
@@ -1468,13 +1537,9 @@ mod tests {
         engine
             .submit_block(canon_2, &hasher, "canon_m2", occ)
             .unwrap();
-        let bob_before_reorg = engine.state.ledger.balance_of("bob");
+        let bob_before_reorg = engine.state.ledger.balance_of(&bob);
         assert!(bob_before_reorg > 0);
-        let transfer = TransferTx {
-            from: "alice".into(),
-            to: "bob".into(),
-            amount_atomic: transfer_amount_atomic,
-        };
+        let transfer = test_transfer(1, 2, transfer_amount_atomic);
         let challenge = AntiSpamChallenge {
             prev_block_hash: pre_hash,
             tx_digest: transfer.digest(),
@@ -1518,15 +1583,15 @@ mod tests {
         assert_eq!(engine.tip_hash(), Some(fork_3_hash));
         assert_eq!(report.block_hash, fork_3_hash);
         assert_eq!(
-            engine.state.ledger.balance_of("bob"),
+            engine.state.ledger.balance_of(&bob),
             bob_before_reorg + transfer_amount_atomic
         );
         assert_eq!(
-            engine.state.ledger.balance_of("alice"),
+            engine.state.ledger.balance_of(&alice),
             alice_reward - transfer_amount_atomic - transfer_discount
         );
 
-        // Sincronização paginada em lotes de 1 bloco para um nó novo
+        // Paginated synchronization in one-block batches for a new node.
         let mut follower = ChainEngine::new(seed, 10_000_000, 125);
         let mut locator: Vec<Hash256> = Vec::new();
         loop {

@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::antispam::{challenge_matches_anchor_window, verify_micro_pow, AntiSpamChallenge};
 use crate::ledger::{Ledger, LedgerError, TransferTx};
-use crate::monetary::{BlockSummary, MonetaryError, MonetaryState};
+use crate::monetary::{BlockSummary, MonetaryError, MonetaryState, OCCUPANCY_SCALE};
 use crate::pow_randomx::{BlockHeader, ConsensusError, Hash256, RandomXHasher};
 use crate::privacy::{
     verify_confidential_tx_against_outputs, ConfidentialTx, KeyImageSet, PrivacyError,
@@ -44,6 +44,7 @@ pub struct HybridBlockReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HybridChainError {
     Consensus(ConsensusError),
+    InvalidOccupancy { actual: u128, max: u128 },
     Ledger(LedgerError),
     Privacy(PrivacyError),
     Monetary(MonetaryError),
@@ -53,6 +54,12 @@ impl fmt::Display for HybridChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Consensus(e) => write!(f, "consensus error: {e}"),
+            Self::InvalidOccupancy { actual, max } => {
+                write!(
+                    f,
+                    "block occupancy exceeds the allowed scale: {actual} > {max}"
+                )
+            }
             Self::Ledger(e) => write!(f, "ledger error: {e}"),
             Self::Privacy(e) => write!(f, "privacy error: {e}"),
             Self::Monetary(e) => write!(f, "monetary error: {e}"),
@@ -107,6 +114,12 @@ impl HybridChainState {
         miner_id: impl Into<String>,
         occupancy_ppm: u128,
     ) -> Result<HybridBlockReport, HybridChainError> {
+        if occupancy_ppm > OCCUPANCY_SCALE {
+            return Err(HybridChainError::InvalidOccupancy {
+                actual: occupancy_ppm,
+                max: OCCUPANCY_SCALE,
+            });
+        }
         if let Some(p) = parent {
             header.validate_parent(p)?;
         }
@@ -150,7 +163,11 @@ impl HybridChainState {
                         rejected_spam += 1;
                         continue;
                     }
-                    if !challenge.matches_transaction_fields(tx.digest(), tx.amount_atomic) {
+                    if !challenge.matches_transaction_fields(
+                        tx.digest(),
+                        tx.amount_atomic,
+                        occupancy_ppm,
+                    ) {
                         rejected_spam += 1;
                         continue;
                     }
@@ -178,7 +195,11 @@ impl HybridChainState {
                         rejected_spam += 1;
                         continue;
                     }
-                    if !challenge.matches_transaction_fields(tx.digest(), tx.discount_atomic) {
+                    if !challenge.matches_transaction_fields(
+                        tx.digest(),
+                        tx.discount_atomic,
+                        occupancy_ppm,
+                    ) {
                         rejected_spam += 1;
                         continue;
                     }
@@ -290,6 +311,7 @@ impl HybridChainState {
 mod tests {
     use super::*;
     use crate::antispam::{solve_micro_pow, verify_micro_pow};
+    use crate::ledger::{test_account, test_transfer};
     use crate::monetary::OCCUPANCY_SCALE;
     use crate::params::ATOMIC_UNITS_PER_SUL;
     use crate::pow_randomx::MockRandomXHasher;
@@ -303,21 +325,21 @@ mod tests {
     #[test]
     fn hybrid_block_applies_transparent_and_confidential_txs_and_rejects_spam() {
         let mut chain = HybridChainState::new(1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
         chain
             .ledger
-            .set_balance("alice", 500 * ATOMIC_UNITS_PER_SUL);
-        chain.ledger.set_balance("bob", 500 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(alice.clone(), 500 * ATOMIC_UNITS_PER_SUL);
+        chain
+            .ledger
+            .set_balance(bob.clone(), 500 * ATOMIC_UNITS_PER_SUL);
 
         let occupancy_ppm = OCCUPANCY_SCALE / 2;
         let amount = 10 * ATOMIC_UNITS_PER_SUL;
         let discount = MonetaryState::calculate_tx_discount(amount, occupancy_ppm);
         let prev_block_hash = [0u8; 32];
 
-        let transfer_tx = TransferTx {
-            from: "alice".to_string(),
-            to: "bob".to_string(),
-            amount_atomic: amount,
-        };
+        let transfer_tx = test_transfer(1, 2, amount);
         let ch_ok = AntiSpamChallenge {
             prev_block_hash,
             tx_digest: transfer_tx.digest(),
@@ -342,11 +364,7 @@ mod tests {
             spam_nonce = spam_nonce.wrapping_add(1);
         }
         let t_spam = HybridTx::Transparent {
-            tx: TransferTx {
-                from: "alice".to_string(),
-                to: "bob".to_string(),
-                amount_atomic: amount,
-            },
+            tx: test_transfer(1, 2, amount),
             challenge: ch_spam,
             nonce: spam_nonce,
         };
@@ -363,13 +381,18 @@ mod tests {
         let real_priv = Scalar::ONE.to_bytes();
         let ki = compute_key_image(&real_priv, &ring[0]).unwrap();
         let blind = 777_888_999u128;
+        let real_pseudo_commitment = PedersenCommitment::commit(amount + discount, blind);
+        let mut ring_commitments = vec![PedersenCommitment::zero(); ring.len()];
+        ring_commitments[0] = real_pseudo_commitment;
         let c_tx = build_confidential_tx(
             vec![RingCtInput {
                 ring_members: ring,
-                pseudo_commitment: PedersenCommitment::commit(amount + discount, blind),
+                ring_commitments,
+                pseudo_commitment: real_pseudo_commitment,
                 key_image: ki,
             }],
             &[blind],
+            &[0],
             &[(carol_addr, amount, [0x66u8; 32], 123)],
             &[0],
             &[real_priv],
@@ -431,12 +454,6 @@ mod tests {
         assert!(!chain.spent_key_images.contains(&ki));
         assert!(chain.valid_outputs.is_empty());
 
-        //for member in &ring_for_registry {
-        //    assert!(chain
-        //        .valid_outputs
-        //        .insert(*member, PedersenCommitment::zero()));
-        //}
-        let real_pseudo_commitment = PedersenCommitment::commit(amount + discount, blind);
         for (idx, member) in ring_for_registry.iter().enumerate() {
             let commitment = if idx == 0 {
                 real_pseudo_commitment
@@ -474,5 +491,91 @@ mod tests {
                 Some(&output.commitment)
             );
         }
+    }
+
+    #[test]
+    fn block_challenge_occupancy_must_match_applied_occupancy() {
+        let mut chain = HybridChainState::new(1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
+        chain
+            .ledger
+            .set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
+        chain.ledger.set_balance(bob, 0);
+
+        let amount = ATOMIC_UNITS_PER_SUL;
+        let transfer = test_transfer(1, 2, amount);
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: transfer.digest(),
+            amount_atomic: amount,
+            occupancy_ppm: 0,
+        };
+        let tx = HybridTx::Transparent {
+            tx: transfer,
+            nonce: solve_micro_pow(&challenge),
+            challenge,
+        };
+        let hasher = MockRandomXHasher;
+        let genesis_seed = [0xA1; 32];
+        let mut header = BlockHeader {
+            version: 1,
+            height: 0,
+            prev_block_hash: [0; 32],
+            merkle_root: [0; 32],
+            timestamp: 1_700_000_000,
+            difficulty_target: [0xFF; 32],
+            nonce: 0,
+        };
+        while header.verify_pow(&hasher, &genesis_seed).is_err() {
+            header.nonce = header.nonce.wrapping_add(1);
+        }
+
+        let report = chain
+            .apply_hybrid_block(
+                None,
+                &header,
+                &hasher,
+                &genesis_seed,
+                &[tx],
+                &[],
+                "miner",
+                OCCUPANCY_SCALE,
+            )
+            .unwrap();
+        assert_eq!(report.transparent_applied, 0);
+        assert_eq!(report.rejected_spam, 1);
+        assert_eq!(chain.ledger.balance_of(&alice), 10 * ATOMIC_UNITS_PER_SUL);
+    }
+
+    #[test]
+    fn block_occupancy_above_scale_is_rejected_before_mutation() {
+        let mut chain = HybridChainState::new(1_000, 125);
+        let before = chain.clone();
+        let result = chain.apply_hybrid_block(
+            None,
+            &BlockHeader {
+                version: 1,
+                height: 0,
+                prev_block_hash: [0; 32],
+                merkle_root: [0; 32],
+                timestamp: 1_700_000_000,
+                difficulty_target: [0xFF; 32],
+                nonce: 0,
+            },
+            &MockRandomXHasher,
+            &[0xA1; 32],
+            &[],
+            &[],
+            "miner",
+            OCCUPANCY_SCALE + 1,
+        );
+
+        assert!(matches!(
+            result,
+            Err(HybridChainError::InvalidOccupancy { .. })
+        ));
+        assert_eq!(chain.ledger.balances, before.ledger.balances);
+        assert_eq!(chain.monetary, before.monetary);
     }
 }

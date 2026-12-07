@@ -21,13 +21,13 @@ use crate::privacy::verify_confidential_tx_against_outputs;
 
 pub type PeerId = String;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_BATCH_BLOCKS: usize = MAX_SYNC_BLOCKS_PER_MESSAGE;
 pub const MAX_PEERS: usize = 64;
 pub const MAX_PENDING_BLOCKS: usize = 128;
 pub const MAX_SEEN_TX_DIGESTS: usize = 8_192;
 pub const MAX_ENCODED_MESSAGE_BYTES: u64 = 2 * 1024 * 1024;
-const MESSAGE_MAGIC: &[u8; 8] = b"SULP2P02";
+const MESSAGE_MAGIC: &[u8; 8] = b"SULP2P03";
 const FRAME_HEADER_SIZE: usize = 8 + 4 + 8;
 const CHECKSUM_SIZE: usize = 32;
 
@@ -1013,7 +1013,6 @@ fn persistence_error(error: PersistenceError) -> P2pError {
 mod tests {
     use super::*;
     use crate::chain_state::HybridTx;
-    use crate::ledger::TransferTx;
     use crate::params::ATOMIC_UNITS_PER_SUL;
     use crate::pow_randomx::MockRandomXHasher;
 
@@ -1586,6 +1585,7 @@ mod tests {
             tx: crate::privacy::ConfidentialTx {
                 inputs: vec![crate::privacy::RingCtInput {
                     ring_members: vec![[0x55; 32]],
+                    ring_commitments: vec![crate::privacy::PedersenCommitment::zero()],
                     pseudo_commitment: crate::privacy::PedersenCommitment::zero(),
                     key_image: [0x66; 32],
                 }],
@@ -1662,19 +1662,16 @@ mod tests {
             &mut downstream_engine,
             &mut mesh,
         );
+        let transfer = crate::ledger::test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
         let challenge = crate::antispam::AntiSpamChallenge {
             prev_block_hash: hash,
-            tx_digest: [0xCC; 32],
+            tx_digest: transfer.digest(),
             amount_atomic: ATOMIC_UNITS_PER_SUL,
             occupancy_ppm: 500_000,
         };
         let nonce = crate::antispam::solve_micro_pow(&challenge);
         let tx = HybridTx::Transparent {
-            tx: TransferTx {
-                from: "alice".into(),
-                to: "bob".into(),
-                amount_atomic: ATOMIC_UNITS_PER_SUL,
-            },
+            tx: transfer,
             challenge,
             nonce,
         };
