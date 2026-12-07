@@ -1,21 +1,9 @@
-mod antispam;
-mod chain_engine;
-mod chain_state;
-mod ledger;
-mod monetary;
-mod p2p;
-mod params;
-mod persistence;
-mod pow_randomx;
-mod privacy;
-mod rpc_cli;
-
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
-use monetary::{BlockSummary, MonetaryState, OCCUPANCY_SCALE};
-use params::*;
+use sul_core::monetary::{BlockSummary, MonetaryState, OCCUPANCY_SCALE};
+use sul_core::{params::*, rpc_cli};
 
 const POPULATION: u32 = 1_000_000;
 const INITIAL_SUPPLY_SUL: u128 = 100_000;
@@ -163,7 +151,7 @@ impl FastLedger {
         let state_snapshot = state.clone();
         let summary = match state.process_block(&valid_amounts, occupancy_ppm) {
             Ok(summary) => summary,
-            Err(monetary::MonetaryError::ArithmeticOverflow) => {
+            Err(sul_core::monetary::MonetaryError::ArithmeticOverflow) => {
                 self.rollback(previous_balances);
                 *state = state_snapshot;
                 return Err(SimulationError::ArithmeticOverflow);
@@ -417,8 +405,8 @@ mod tests {
 
     #[test]
     fn smoke_test_antispam_pow_and_ledger_parity() {
-        use crate::antispam::{solve_micro_pow, verify_micro_pow, AntiSpamChallenge};
-        use crate::pow_randomx::{BlockHeader, MockRandomXHasher};
+        use sul_core::antispam::{solve_micro_pow, verify_micro_pow, AntiSpamChallenge};
+        use sul_core::pow_randomx::{BlockHeader, MockRandomXHasher};
 
         let occupancy_ppm = OCCUPANCY_SCALE / 2;
         let amount = 10 * ATOMIC_UNITS_PER_SUL;
@@ -492,7 +480,7 @@ mod tests {
 
     #[test]
     fn fast_and_general_ledgers_match_for_valid_transactions() {
-        use crate::ledger::Ledger;
+        use sul_core::ledger::{account_id_from_secret, Ledger, TransferTx};
 
         let population = 2;
         let account_balance = 100 * ATOMIC_UNITS_PER_SUL;
@@ -500,8 +488,12 @@ mod tests {
         fast.initialize_population(account_balance * u128::from(population), population);
 
         let mut general = Ledger::new();
-        let account_0 = crate::ledger::test_account(1);
-        let account_1 = crate::ledger::test_account(2);
+        let mut secret_0 = [0; 32];
+        secret_0[0] = 1;
+        let mut secret_1 = [0; 32];
+        secret_1[0] = 2;
+        let account_0 = account_id_from_secret(&secret_0).unwrap();
+        let account_1 = account_id_from_secret(&secret_1).unwrap();
         general.set_balance(account_0.clone(), account_balance);
         general.set_balance(account_1.clone(), account_balance);
         general.set_balance("miner", 0);
@@ -510,11 +502,11 @@ mod tests {
         let mut fast_state = MonetaryState::new(initial_supply_sul, INITIAL_EMISSION_BPS);
         let mut general_state = fast_state.clone();
         let txs = [(0, 1, 10 * ATOMIC_UNITS_PER_SUL)];
-        let general_txs = [crate::ledger::test_transfer(
-            1,
-            2,
-            10 * ATOMIC_UNITS_PER_SUL,
-        )];
+        let general_txs =
+            [
+                TransferTx::signed(&secret_0, account_1.clone(), 10 * ATOMIC_UNITS_PER_SUL)
+                    .unwrap(),
+            ];
         let occupancy_ppm = OCCUPANCY_SCALE * 85 / 100;
 
         let (fast_summary, _) = fast

@@ -1,12 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 
 use bincode::Options;
 
 use crate::antispam::Hash32;
+#[cfg(test)]
+use crate::chain_engine::compute_block_merkle_root;
 use crate::chain_engine::{
-    compute_block_merkle_root, hybrid_tx_digest, Block, ChainEngine, ChainEngineError,
-    StoredBlockInfo, MAX_BLOCK_TXS,
+    hybrid_tx_digest, Block, ChainEngine, ChainEngineError, StoredBlockInfo, MAX_BLOCK_TXS,
 };
 use crate::chain_state::{HybridChainError, HybridTx};
 use crate::params::{
@@ -21,7 +25,14 @@ use crate::privacy::verify_confidential_tx_against_outputs;
 
 pub type PeerId = String;
 
+pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 2_000;
+pub const MAX_PEER_PENALTY: u32 = 100;
+pub const PENALTY_INVALID_FRAME: u32 = 100;
+pub const PENALTY_VERSION_MISMATCH: u32 = 50;
+pub const PENALTY_PROTOCOL_VIOLATION: u32 = 20;
+pub const PENALTY_INVALID_DATA: u32 = 35;
 pub const PROTOCOL_VERSION: u32 = 3;
+
 pub const MAX_BATCH_BLOCKS: usize = MAX_SYNC_BLOCKS_PER_MESSAGE;
 pub const MAX_PEERS: usize = 64;
 pub const MAX_PENDING_BLOCKS: usize = 128;
@@ -30,6 +41,346 @@ pub const MAX_ENCODED_MESSAGE_BYTES: u64 = 2 * 1024 * 1024;
 const MESSAGE_MAGIC: &[u8; 8] = b"SULP2P03";
 const FRAME_HEADER_SIZE: usize = 8 + 4 + 8;
 const CHECKSUM_SIZE: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerReputation {
+    pub score: u32,
+    pub banned_until: Option<Instant>,
+}
+
+impl Default for PeerReputation {
+    fn default() -> Self {
+        Self {
+            score: 0,
+            banned_until: None,
+        }
+    }
+}
+
+impl PeerReputation {
+    pub fn is_banned(&self, now: Instant) -> bool {
+        self.banned_until.map_or(false, |until| now < until)
+    }
+
+    pub fn penalize(&mut self, points: u32, ban_duration: Duration, now: Instant) -> bool {
+        self.score = self.score.saturating_add(points);
+        if self.score >= MAX_PEER_PENALTY {
+            self.banned_until = Some(now + ban_duration);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+impl Transport for InMemoryMesh {
+    fn send(&mut self, from: &str, to: &str, message: P2pMessage) -> Result<(), P2pError> {
+        if !self.inboxes.contains_key(from) {
+            return Err(P2pError::Transport(format!("unregistered sender: {from}")));
+        }
+        let encoded = encode_message(&message)?;
+        let decoded = decode_message(&encoded)?;
+        let inbox = self
+            .inboxes
+            .get_mut(to)
+            .ok_or_else(|| P2pError::Transport(format!("unregistered recipient: {to}")))?;
+        inbox.push_back((from.to_string(), decoded));
+        Ok(())
+    }
+
+    fn receive(&mut self, recipient: &str) -> Option<(PeerId, P2pMessage)> {
+        self.inboxes
+            .get_mut(recipient)
+            .and_then(VecDeque::pop_front)
+    }
+}
+
+/// Writes a versioned, BLAKE3-checksummed frame to a byte stream.
+pub fn write_framed_message<W: Write>(
+    writer: &mut W,
+    message: &P2pMessage,
+) -> Result<(), P2pError> {
+    let frame = encode_message(message)?;
+    writer
+        .write_all(&frame)
+        .map_err(|err| P2pError::Transport(format!("failed to write frame: {err}")))?;
+    writer
+        .flush()
+        .map_err(|err| P2pError::Transport(format!("failed to flush frame: {err}")))?;
+    Ok(())
+}
+
+/// Reads and validates a framed message with strict size bounds before allocation.
+pub fn read_framed_message<R: Read>(reader: &mut R) -> Result<P2pMessage, P2pError> {
+    let mut header = [0u8; FRAME_HEADER_SIZE];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(P2pError::Transport("peer closed connection".into()));
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            return Err(P2pError::Transport("socket read timed out".into()));
+        }
+        Err(err) => {
+            return Err(P2pError::Transport(format!(
+                "failed to read frame header: {err}"
+            )));
+        }
+    }
+
+    if &header[..8] != MESSAGE_MAGIC {
+        return Err(P2pError::InvalidMessage("invalid frame header"));
+    }
+
+    let version = u32::from_le_bytes(header[8..12].try_into().expect("fixed version size"));
+    if version != PROTOCOL_VERSION {
+        return Err(P2pError::ProtocolVersionMismatch(version));
+    }
+
+    let payload_len = u64::from_le_bytes(header[12..20].try_into().expect("fixed length size"));
+    if payload_len > MAX_ENCODED_MESSAGE_BYTES {
+        return Err(P2pError::MessageTooLarge {
+            actual: payload_len as usize,
+            max: MAX_ENCODED_MESSAGE_BYTES as usize,
+        });
+    }
+
+    let payload_len_usize =
+        usize::try_from(payload_len).map_err(|_| P2pError::MessageTooLarge {
+            actual: usize::MAX,
+            max: MAX_ENCODED_MESSAGE_BYTES as usize,
+        })?;
+
+    let mut payload = vec![0u8; payload_len_usize];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|err| P2pError::Transport(format!("failed to read payload: {err}")))?;
+
+    let mut checksum = [0u8; CHECKSUM_SIZE];
+    reader
+        .read_exact(&mut checksum)
+        .map_err(|err| P2pError::Transport(format!("failed to read checksum: {err}")))?;
+
+    let mut full_frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload_len_usize + CHECKSUM_SIZE);
+    full_frame.extend_from_slice(&header);
+    full_frame.extend_from_slice(&payload);
+    full_frame.extend_from_slice(&checksum);
+
+    decode_message(&full_frame)
+}
+
+/// TCP transport adapter with configurable read/write timeouts and peer ban tracking.
+pub struct TcpPeerTransport {
+    listener: Option<TcpListener>,
+    connections: HashMap<PeerId, TcpStream>,
+    addresses: HashMap<PeerId, SocketAddr>,
+    reputations: HashMap<PeerId, PeerReputation>,
+    timeout: Duration,
+    ban_duration: Duration,
+}
+
+impl TcpPeerTransport {
+    pub fn bind(addr: SocketAddr, timeout_ms: u64) -> Result<Self, P2pError> {
+        let listener = TcpListener::bind(addr)
+            .map_err(|err| P2pError::Transport(format!("failed to bind TCP listener: {err}")))?;
+        listener.set_nonblocking(true).map_err(|err| {
+            P2pError::Transport(format!("failed to set nonblocking listener: {err}"))
+        })?;
+        Ok(Self {
+            listener: Some(listener),
+            connections: HashMap::new(),
+            addresses: HashMap::new(),
+            reputations: HashMap::new(),
+            timeout: Duration::from_millis(timeout_ms.max(1)),
+            ban_duration: Duration::from_secs(300),
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, P2pError> {
+        self.listener
+            .as_ref()
+            .ok_or_else(|| P2pError::Transport("listener not available".into()))?
+            .local_addr()
+            .map_err(|err| P2pError::Transport(format!("failed to read local addr: {err}")))
+    }
+
+    pub fn connected_peers(&self) -> Vec<PeerId> {
+        self.connections.keys().cloned().collect()
+    }
+
+    pub fn is_connected(&self, peer_id: &str) -> bool {
+        self.connections.contains_key(peer_id)
+    }
+
+    fn configure_stream(stream: &TcpStream, timeout: Duration) -> Result<(), P2pError> {
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| P2pError::Transport(format!("failed to set read timeout: {err}")))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| P2pError::Transport(format!("failed to set write timeout: {err}")))?;
+        Ok(())
+    }
+
+    pub fn connect_peer(
+        &mut self,
+        peer_id: impl Into<PeerId>,
+        addr: SocketAddr,
+    ) -> Result<(), P2pError> {
+        let id = peer_id.into();
+        let now = Instant::now();
+        if self
+            .reputations
+            .get(&id)
+            .map_or(false, |rep| rep.is_banned(now))
+        {
+            return Err(P2pError::Transport(format!(
+                "peer is temporarily banned: {id}"
+            )));
+        }
+        self.addresses.insert(id.clone(), addr);
+        let stream = TcpStream::connect_timeout(&addr, self.timeout)
+            .map_err(|err| P2pError::Transport(format!("failed to connect to {addr}: {err}")))?;
+        Self::configure_stream(&stream, self.timeout)?;
+        self.connections.insert(id, stream);
+        Ok(())
+    }
+
+    pub fn accept_incoming(&mut self) -> Result<usize, P2pError> {
+        let Some(listener) = &self.listener else {
+            return Ok(0);
+        };
+        let mut accepted = 0;
+        loop {
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    if self.connections.len() >= MAX_PEERS {
+                        continue;
+                    }
+                    Self::configure_stream(&stream, self.timeout)?;
+                    let peer_id = addr.to_string();
+                    self.addresses.insert(peer_id.clone(), addr);
+                    self.connections.insert(peer_id, stream);
+                    accepted += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    return Err(P2pError::Transport(format!("accept failed: {err}")));
+                }
+            }
+        }
+        Ok(accepted)
+    }
+
+    pub fn record_violation(&mut self, peer_id: &str, points: u32) -> bool {
+        let now = Instant::now();
+        let rep = self.reputations.entry(peer_id.to_string()).or_default();
+        let banned = rep.penalize(points, self.ban_duration, now);
+        if banned {
+            self.connections.remove(peer_id);
+        }
+        banned
+    }
+
+    pub fn reconnect_peer(&mut self, peer_id: &str) -> Result<(), P2pError> {
+        let now = Instant::now();
+        if self
+            .reputations
+            .get(peer_id)
+            .map_or(false, |rep| rep.is_banned(now))
+        {
+            return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
+        }
+        let addr = *self
+            .addresses
+            .get(peer_id)
+            .ok_or_else(|| P2pError::Transport(format!("no known address for peer {peer_id}")))?;
+        let stream = TcpStream::connect_timeout(&addr, self.timeout)
+            .map_err(|err| P2pError::Transport(format!("reconnect to {addr} failed: {err}")))?;
+        Self::configure_stream(&stream, self.timeout)?;
+        self.connections.insert(peer_id.to_string(), stream);
+        Ok(())
+    }
+
+    pub fn receive_framed(&mut self, peer_id: &str) -> Result<Option<P2pMessage>, P2pError> {
+        let now = Instant::now();
+        if self
+            .reputations
+            .get(peer_id)
+            .map_or(false, |rep| rep.is_banned(now))
+        {
+            return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
+        }
+        let Some(mut stream) = self
+            .connections
+            .get(peer_id)
+            .and_then(|s| s.try_clone().ok())
+        else {
+            return Ok(None);
+        };
+        match read_framed_message(&mut stream) {
+            Ok(msg) => {
+                if let P2pMessage::Hello {
+                    peer_id: identity, ..
+                } = &msg
+                {
+                    if !identity.is_empty() && identity != peer_id {
+                        if self.connections.contains_key(identity) {
+                            self.record_violation(peer_id, PENALTY_PROTOCOL_VIOLATION);
+                            return Err(P2pError::PeerIdentityMismatch);
+                        }
+                        if let Some(connection) = self.connections.remove(peer_id) {
+                            self.connections.insert(identity.clone(), connection);
+                        }
+                        if let Some(address) = self.addresses.remove(peer_id) {
+                            self.addresses.insert(identity.clone(), address);
+                        }
+                    }
+                }
+                Ok(Some(msg))
+            }
+            Err(P2pError::Transport(msg)) if msg.contains("timed out") => Ok(None),
+            Err(err @ P2pError::ProtocolVersionMismatch(_)) => {
+                self.record_violation(peer_id, PENALTY_VERSION_MISMATCH);
+                Err(err)
+            }
+            Err(err @ P2pError::InvalidMessage(_))
+            | Err(err @ P2pError::MessageTooLarge { .. }) => {
+                self.record_violation(peer_id, PENALTY_INVALID_FRAME);
+                Err(err)
+            }
+            Err(err) => {
+                self.connections.remove(peer_id);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn send_framed(&mut self, peer_id: &str, message: &P2pMessage) -> Result<(), P2pError> {
+        let now = Instant::now();
+        if self
+            .reputations
+            .get(peer_id)
+            .map_or(false, |rep| rep.is_banned(now))
+        {
+            return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
+        }
+        let mut stream = self
+            .connections
+            .get(peer_id)
+            .and_then(|s| s.try_clone().ok())
+            .ok_or_else(|| P2pError::Transport(format!("no active TCP stream for {peer_id}")))?;
+        if let Err(err) = write_framed_message(&mut stream, message) {
+            self.connections.remove(peer_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -223,6 +574,26 @@ impl P2pNode {
         }
     }
 
+    pub fn peer_summary(&self, peer_id: &str) -> Option<&PeerInfo> {
+        self.peers.get(peer_id)
+    }
+
+    pub fn active_peer_count(&self) -> usize {
+        self.peers.iter().count()
+    }
+
+    pub fn prepare_header_request(
+        &self,
+        peer_id: &str,
+        engine: &ChainEngine,
+    ) -> Result<P2pMessage, P2pError> {
+        let _ = self.peer(peer_id)?;
+        let preferred = self.sync.peer_locators.get(peer_id).copied();
+        Ok(P2pMessage::GetHeaders {
+            locator: build_locator(engine, preferred),
+        })
+    }
+
     pub fn with_store(mut self, store: DiskStore) -> Self {
         self.store = Some(store);
         self
@@ -321,9 +692,7 @@ impl P2pNode {
                     );
                     outbound.push(OutboundPacket {
                         to: from.to_string(),
-                        message: P2pMessage::GetHeaders {
-                            locator: build_locator(engine, None),
-                        },
+                        message: self.prepare_header_request(from, engine)?,
                     });
                 }
             }
@@ -592,6 +961,7 @@ impl P2pNode {
     }
 
     /// Handles one queued transport message and sends all resulting packets.
+    #[cfg(test)]
     pub fn poll_transport<T: Transport, H: RandomXHasher>(
         &mut self,
         transport: &mut T,
@@ -846,16 +1216,19 @@ pub fn decode_message(frame: &[u8]) -> Result<P2pMessage, P2pError> {
 }
 
 /// Transport adapters move typed protocol messages without owning chain logic.
+#[cfg(test)]
 pub trait Transport {
     fn send(&mut self, from: &str, to: &str, message: P2pMessage) -> Result<(), P2pError>;
     fn receive(&mut self, recipient: &str) -> Option<(PeerId, P2pMessage)>;
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct InMemoryMesh {
     inboxes: HashMap<PeerId, VecDeque<(PeerId, P2pMessage)>>,
 }
 
+#[cfg(test)]
 impl InMemoryMesh {
     pub fn register(&mut self, peer_id: impl Into<PeerId>) {
         self.inboxes.entry(peer_id.into()).or_default();
@@ -863,26 +1236,6 @@ impl InMemoryMesh {
 
     pub fn pending_messages(&self, peer_id: &str) -> usize {
         self.inboxes.get(peer_id).map_or(0, VecDeque::len)
-    }
-}
-
-impl Transport for InMemoryMesh {
-    fn send(&mut self, from: &str, to: &str, message: P2pMessage) -> Result<(), P2pError> {
-        if !self.inboxes.contains_key(from) {
-            return Err(P2pError::Transport(format!("unregistered sender: {from}")));
-        }
-        let inbox = self
-            .inboxes
-            .get_mut(to)
-            .ok_or_else(|| P2pError::Transport(format!("unregistered recipient: {to}")))?;
-        inbox.push_back((from.to_string(), message));
-        Ok(())
-    }
-
-    fn receive(&mut self, recipient: &str) -> Option<(PeerId, P2pMessage)> {
-        self.inboxes
-            .get_mut(recipient)
-            .and_then(VecDeque::pop_front)
     }
 }
 
@@ -1698,5 +2051,92 @@ mod tests {
 
         assert_eq!(right_engine.mempool.len(), 1);
         assert_eq!(downstream_engine.mempool.len(), 1);
+    }
+    #[test]
+    fn tcp_transport_exchanges_framed_messages_and_enforces_timeouts() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        client.connect_peer("server", addr).unwrap();
+
+        let accepted = server.accept_incoming().unwrap();
+        assert_eq!(accepted, 1);
+        let inbound_connection = server.connections.keys().next().unwrap().clone();
+
+        // Sem dados enviados ainda, leitura deve respeitar o timeout e retornar Ok(None).
+        assert_eq!(server.receive_framed(&inbound_connection).unwrap(), None);
+
+        let hello = P2pMessage::Hello {
+            network_id: [1; 32],
+            genesis_hash: [2; 32],
+            peer_id: "client".into(),
+        };
+        client.send_framed("server", &hello).unwrap();
+        assert_eq!(
+            server.receive_framed(&inbound_connection).unwrap(),
+            Some(hello)
+        );
+        assert!(server.is_connected("client"));
+
+        let ping = P2pMessage::Ping(777);
+        client.send_framed("server", &ping).unwrap();
+
+        let received = server.receive_framed("client").unwrap();
+        assert_eq!(received, Some(ping));
+
+        let pong = P2pMessage::Pong(777);
+        server.send_framed("client", &pong).unwrap();
+        assert_eq!(client.receive_framed("server").unwrap(), Some(pong));
+    }
+
+    #[test]
+    fn tcp_transport_penalizes_and_bans_peer_on_version_or_frame_violations() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        client.connect_peer("server", addr).unwrap();
+        server.accept_incoming().unwrap();
+        let inbound_connection = server.connections.keys().next().unwrap().clone();
+
+        // Envia um quadro com versão incompatível.
+        let mut bad_version_frame = encode_message(&P2pMessage::Ping(1)).unwrap();
+        bad_version_frame[8..12].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
+        let mut stream = client
+            .connections
+            .get("server")
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        stream.write_all(&bad_version_frame).unwrap();
+        stream.flush().unwrap();
+
+        let err = server.receive_framed(&inbound_connection).unwrap_err();
+        assert!(matches!(err, P2pError::ProtocolVersionMismatch(_)));
+        assert_eq!(
+            server.reputations.get(&inbound_connection).unwrap().score,
+            PENALTY_VERSION_MISMATCH
+        );
+
+        // Acumula penalidades até o banimento temporário.
+        let banned = server.record_violation(&inbound_connection, MAX_PEER_PENALTY);
+        assert!(banned);
+        assert!(server
+            .send_framed(&inbound_connection, &P2pMessage::Ping(2))
+            .is_err());
+    }
+
+    #[test]
+    fn read_framed_message_rejects_oversized_payload_header() {
+        let mut forged_header = [0u8; FRAME_HEADER_SIZE];
+        forged_header[..8].copy_from_slice(MESSAGE_MAGIC);
+        forged_header[8..12].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        let oversized = MAX_ENCODED_MESSAGE_BYTES + 1;
+        forged_header[12..20].copy_from_slice(&oversized.to_le_bytes());
+
+        let mut cursor = std::io::Cursor::new(forged_header);
+        let err = read_framed_message(&mut cursor).unwrap_err();
+        assert!(matches!(err, P2pError::MessageTooLarge { .. }));
     }
 }

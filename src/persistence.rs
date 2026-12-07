@@ -1,6 +1,5 @@
 use std::fmt;
-use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +21,7 @@ pub enum PersistenceError {
     Io(io::Error),
     Serialization(String),
     UnsupportedVersion(u32),
+    MigrationRequired { from: u32, to: u32 },
     InvalidFile,
     BlockHashMismatch { expected: Hash256, actual: Hash256 },
     CorruptedChecksum { expected: Hash256, actual: Hash256 },
@@ -35,6 +35,12 @@ impl fmt::Display for PersistenceError {
             Self::Serialization(message) => write!(formatter, "serialization error: {message}"),
             Self::UnsupportedVersion(version) => {
                 write!(formatter, "unsupported persistence version: {version}")
+            }
+            Self::MigrationRequired { from, to } => {
+                write!(
+                    formatter,
+                    "persistence schema migration required from version {from} to {to}"
+                )
             }
             Self::InvalidFile => write!(formatter, "invalid or truncated persistence file"),
             Self::BlockHashMismatch { expected, actual } => write!(
@@ -64,7 +70,10 @@ pub struct DiskStore {
 impl DiskStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join(BLOCKS_DIRECTORY)).map_err(PersistenceError::Io)?;
+        let blocks_dir = root.join(BLOCKS_DIRECTORY);
+        fs::create_dir_all(&blocks_dir).map_err(PersistenceError::Io)?;
+        cleanup_stale_temp_files(&root)?;
+        cleanup_stale_temp_files(&blocks_dir)?;
         Ok(Self { root })
     }
 
@@ -83,7 +92,10 @@ impl DiskStore {
 
     pub fn read_block(&self, hash: &Hash256) -> Result<Block, PersistenceError> {
         let path = self.block_path(hash);
-        let payload = self.read_framed(&path, BLOCK_SCHEMA_VERSION)?;
+        let (version, payload) = self.read_framed_any_version(&path)?;
+        if version != BLOCK_SCHEMA_VERSION {
+            return Err(PersistenceError::UnsupportedVersion(version));
+        }
         let block: Block = bincode::deserialize(&payload)
             .map_err(|error| PersistenceError::Serialization(error.to_string()))?;
         let actual = block.header.structural_digest();
@@ -108,9 +120,18 @@ impl DiskStore {
 
     pub fn load_engine_snapshot(&self) -> Result<ChainEngine, PersistenceError> {
         let path = self.root.join(SNAPSHOT_FILE);
-        let payload = self.read_framed(&path, SNAPSHOT_SCHEMA_VERSION)?;
-        bincode::deserialize(&payload)
-            .map_err(|error| PersistenceError::Serialization(error.to_string()))
+        let (version, payload) = self.read_framed_any_version(&path)?;
+        if version == SNAPSHOT_SCHEMA_VERSION {
+            return bincode::deserialize(&payload)
+                .map_err(|error| PersistenceError::Serialization(error.to_string()));
+        }
+        if version < SNAPSHOT_SCHEMA_VERSION {
+            return Err(PersistenceError::MigrationRequired {
+                from: version,
+                to: SNAPSHOT_SCHEMA_VERSION,
+            });
+        }
+        Err(PersistenceError::UnsupportedVersion(version))
     }
 
     fn block_path(&self, hash: &Hash256) -> PathBuf {
@@ -167,10 +188,13 @@ impl DiskStore {
             let _ = fs::remove_file(&temp_path);
             return Err(PersistenceError::Io(error));
         }
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 
-    fn read_framed(&self, path: &Path, expected_version: u32) -> Result<Vec<u8>, PersistenceError> {
+    fn read_framed_any_version(&self, path: &Path) -> Result<(u32, Vec<u8>), PersistenceError> {
         let frame = fs::read(path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 PersistenceError::MissingFile(path.to_path_buf())
@@ -183,9 +207,6 @@ impl DiskStore {
             return Err(PersistenceError::InvalidFile);
         }
         let version = u32::from_le_bytes(frame[8..12].try_into().expect("fixed version size"));
-        if version != expected_version {
-            return Err(PersistenceError::UnsupportedVersion(version));
-        }
         let payload_len = u64::from_le_bytes(frame[12..20].try_into().expect("fixed length size"));
         let payload_len =
             usize::try_from(payload_len).map_err(|_| PersistenceError::InvalidFile)?;
@@ -205,8 +226,27 @@ impl DiskStore {
         if expected != actual {
             return Err(PersistenceError::CorruptedChecksum { expected, actual });
         }
-        Ok(frame[HEADER_SIZE..checksum_start].to_vec())
+        Ok((version, frame[HEADER_SIZE..checksum_start].to_vec()))
     }
+}
+
+fn cleanup_stale_temp_files(dir: &Path) -> Result<(), PersistenceError> {
+    let entries = fs::read_dir(dir).map_err(PersistenceError::Io)?;
+    for entry in entries {
+        let entry = entry.map_err(PersistenceError::Io)?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or(false, |name| {
+                    name.starts_with('.') && name.ends_with(".tmp")
+                })
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 fn hex_hash(hash: &Hash256) -> String {

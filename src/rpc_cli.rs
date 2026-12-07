@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::antispam::{solve_micro_pow, AntiSpamChallenge};
@@ -10,6 +13,10 @@ use crate::chain_engine::{
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridTx};
 use crate::ledger::{account_id_from_secret, parse_signing_key, TransferTx};
 use crate::monetary::OCCUPANCY_SCALE;
+use crate::p2p::{
+    P2pError, P2pNode, TcpPeerTransport, DEFAULT_TCP_TIMEOUT_MS, PENALTY_INVALID_DATA,
+    PENALTY_PROTOCOL_VIOLATION,
+};
 use crate::params::ATOMIC_UNITS_PER_SUL;
 use crate::persistence::{DiskStore, PersistenceError};
 use crate::pow_randomx::{
@@ -17,12 +24,12 @@ use crate::pow_randomx::{
 };
 use crate::privacy::verify_confidential_tx_against_outputs;
 
-const DEFAULT_DATA_DIRECTORY: &str = ".sul-node";
-const DEFAULT_GENESIS_SEED: Hash256 = [0x53; 32];
-const DEFAULT_INITIAL_SUPPLY_SUL: u128 = 1_000;
-const DEFAULT_INITIAL_EMISSION_BPS: u128 = 125;
-const DEFAULT_OCCUPANCY_PPM: u128 = 500_000;
-const DEFAULT_MAX_NONCE_ATTEMPTS: u64 = 1_000_000;
+pub const DEFAULT_DATA_DIRECTORY: &str = ".sul-node";
+pub const DEFAULT_GENESIS_SEED: Hash256 = [0x53; 32];
+pub const DEFAULT_INITIAL_SUPPLY_SUL: u128 = 1_000;
+pub const DEFAULT_INITIAL_EMISSION_BPS: u128 = 125;
+pub const DEFAULT_OCCUPANCY_PPM: u128 = 500_000;
+pub const DEFAULT_MAX_NONCE_ATTEMPTS: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStatus {
@@ -57,6 +64,7 @@ pub enum RpcError {
     Hybrid(HybridChainError),
     Consensus(ConsensusError),
     Persistence(PersistenceError),
+    P2p(String),
     Hasher(String),
     MiningFailed(String),
 }
@@ -70,6 +78,7 @@ impl fmt::Display for RpcError {
             Self::Hybrid(error) => write!(formatter, "transaction operation failed: {error}"),
             Self::Consensus(error) => write!(formatter, "consensus operation failed: {error}"),
             Self::Persistence(error) => write!(formatter, "persistence operation failed: {error}"),
+            Self::P2p(error) => write!(formatter, "P2P operation failed: {error}"),
             Self::Hasher(error) => write!(formatter, "RandomX hasher failed: {error}"),
             Self::MiningFailed(message) => write!(formatter, "mining failed: {message}"),
         }
@@ -281,8 +290,12 @@ impl<'a> NodeRpc<'a> {
         };
 
         if let Some(store) = self.store {
-            store.write_block(&report.block_hash, &block)?;
-            store.save_engine_snapshot(self.engine)?;
+            if let Err(error) = store.write_block(&report.block_hash, &block) {
+                return Err(error.into());
+            }
+            if let Err(error) = store.save_engine_snapshot(self.engine) {
+                return Err(error.into());
+            }
         }
 
         let chainwork = self
@@ -334,6 +347,11 @@ pub fn run_cli_args<H: RandomXHasher>(
         .first()
         .map(String::as_str)
         .ok_or_else(|| RpcError::InvalidArgument(usage()))?;
+
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(command_usage(command));
+    }
+
     let options = parse_options(&args[1..])?;
 
     match command {
@@ -354,6 +372,11 @@ pub fn run_cli_args<H: RandomXHasher>(
         "balance" => {
             reject_unknown_options(&options, &["account"])?;
             let account = required_option(&options, "account")?;
+            if account.trim().is_empty() {
+                return Err(RpcError::InvalidArgument(
+                    "account must not be empty".into(),
+                ));
+            }
             let balance = rpc.balance(account);
             Ok(format!(
                 "account={account}\nbalance_sul={}\nbalance_atomic={}",
@@ -367,6 +390,11 @@ pub fn run_cli_args<H: RandomXHasher>(
             )?;
             let from = required_option(&options, "from")?.to_string();
             let to = required_option(&options, "to")?.to_string();
+            if from.trim().is_empty() || to.trim().is_empty() {
+                return Err(RpcError::InvalidArgument(
+                    "--from and --to must not be empty".into(),
+                ));
+            }
             let amount_atomic = parse_sul_amount(required_option(&options, "amount-sul")?)?;
             let occupancy_ppm = optional_u128(&options, "occupancy-ppm", DEFAULT_OCCUPANCY_PPM)?;
             if occupancy_ppm > OCCUPANCY_SCALE {
@@ -421,14 +449,12 @@ pub fn run_cli_args<H: RandomXHasher>(
                     .expected_next_difficulty_target()
                     .map_err(RpcError::Chain)?,
             };
-            let timestamp = options
-                .get("timestamp")
-                .map(|value| {
-                    value.parse::<u64>().map_err(|error| {
-                        RpcError::InvalidArgument(format!("invalid timestamp: {error}"))
-                    })
-                })
-                .transpose()?;
+            let timestamp = match options.get("timestamp") {
+                Some(value) => Some(value.parse::<u64>().map_err(|error| {
+                    RpcError::InvalidArgument(format!("invalid timestamp: {error}"))
+                })?),
+                None => None,
+            };
             let timestamp = match timestamp {
                 Some(timestamp) => timestamp,
                 None => unix_timestamp()?,
@@ -451,11 +477,12 @@ pub fn run_cli_args<H: RandomXHasher>(
                 max_attempts,
             )?;
             Ok(format!(
-                "height={}\nhash={}\nchainwork={}\ntransactions={}\nblock_emission_atomic={}\nnew_supply_atomic={}",
+                "height={}\nhash={}\nchainwork={}\ntransactions={}\nrejected_spam={}\nblock_emission_atomic={}\nnew_supply_atomic={}",
                 mined.height,
                 hex_hash(&mined.hash),
                 mined.chainwork,
                 mined.transaction_count,
+                report.rejected_spam,
                 report.summary.block_emission,
                 report.summary.new_supply
             ))
@@ -471,10 +498,19 @@ pub fn run_cli_args<H: RandomXHasher>(
 
 /// Loads local state or initializes a development chain, then executes one CLI command.
 pub fn run_node_cli(args: &[String]) -> Result<String, RpcError> {
-    if args == ["help"] || args == ["--help"] {
+    if args == ["help"] || args == ["--help"] || args == ["-h"] {
         return Ok(usage());
     }
     let (command_args, data_directory) = take_data_directory(args)?;
+    if command_args.first().map(String::as_str) == Some("run") {
+        if command_args
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            return Ok(command_usage("run"));
+        }
+        return run_p2p_daemon(&command_args[1..], data_directory);
+    }
     let store = DiskStore::new(data_directory)?;
     let mut engine = match store.load_engine_snapshot() {
         Ok(engine) => engine,
@@ -488,6 +524,188 @@ pub fn run_node_cli(args: &[String]) -> Result<String, RpcError> {
     let hasher = RealRandomXHasher::new(&engine.genesis_seed).map_err(RpcError::Hasher)?;
     let mut rpc = NodeRpc::new(&mut engine, Some(&store));
     run_cli_args(&command_args, &mut rpc, &hasher)
+}
+
+fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, RpcError> {
+    let options = parse_options(args)?;
+    reject_unknown_options(&options, &["listen", "peer-id", "peers"])?;
+    let listen = options
+        .get("listen")
+        .map(String::as_str)
+        .unwrap_or("0.0.0.0:8333");
+    let listen_addr = listen
+        .parse::<SocketAddr>()
+        .map_err(|error| RpcError::InvalidArgument(format!("invalid listen address: {error}")))?;
+    let peer_specs = parse_peer_specs(options.get("peers").map(String::as_str).unwrap_or(""))?;
+
+    let store = DiskStore::new(data_directory)?;
+    let mut engine = match store.load_engine_snapshot() {
+        Ok(engine) => engine,
+        Err(PersistenceError::MissingFile(_)) => ChainEngine::new(
+            DEFAULT_GENESIS_SEED,
+            DEFAULT_INITIAL_SUPPLY_SUL,
+            DEFAULT_INITIAL_EMISSION_BPS,
+        ),
+        Err(error) => return Err(RpcError::Persistence(error)),
+    };
+    let genesis_hash = engine.canonical_hashes().first().copied().ok_or_else(|| {
+        RpcError::InvalidArgument(
+            "cannot start P2P before the local chain contains a genesis block".into(),
+        )
+    })?;
+    let hasher = RealRandomXHasher::new(&engine.genesis_seed).map_err(RpcError::Hasher)?;
+    let mut transport =
+        TcpPeerTransport::bind(listen_addr, DEFAULT_TCP_TIMEOUT_MS).map_err(p2p_error)?;
+    let peer_id = required_option(&options, "peer-id")?.trim().to_string();
+    if peer_id.trim().is_empty() {
+        return Err(RpcError::InvalidArgument(
+            "--peer-id must not be empty".into(),
+        ));
+    }
+    if peer_specs.iter().any(|(id, _)| id == &peer_id) {
+        return Err(RpcError::InvalidArgument(
+            "--peer-id must differ from every configured peer ID".into(),
+        ));
+    }
+
+    let mut node =
+        P2pNode::new(peer_id.clone(), engine.genesis_seed, genesis_hash).with_store(store);
+    for (remote_id, address) in &peer_specs {
+        match transport.connect_peer(remote_id.clone(), *address) {
+            Ok(()) => {
+                transport
+                    .send_framed(remote_id, &node.hello())
+                    .map_err(p2p_error)?;
+            }
+            Err(error) => eprintln!("Could not connect to peer {remote_id}: {error}"),
+        }
+    }
+
+    let mut reconnect_attempts = HashMap::<String, Instant>::new();
+    let mut logged_peers = HashSet::new();
+    println!(
+        "P2P node {peer_id} listening on {}; Ctrl+C to stop",
+        transport.local_addr().map_err(p2p_error)?
+    );
+
+    loop {
+        let peers_before_accept: std::collections::HashSet<_> =
+            transport.connected_peers().into_iter().collect();
+        transport.accept_incoming().map_err(p2p_error)?;
+        for accepted_peer in transport.connected_peers() {
+            if !peers_before_accept.contains(&accepted_peer) {
+                transport
+                    .send_framed(&accepted_peer, &node.hello())
+                    .map_err(p2p_error)?;
+            }
+        }
+
+        for transport_peer in transport.connected_peers() {
+            match transport.receive_framed(&transport_peer) {
+                Ok(Some(message)) => {
+                    let remote_id = match &message {
+                        crate::p2p::P2pMessage::Hello { peer_id, .. } => peer_id.clone(),
+                        _ => transport_peer.clone(),
+                    };
+                    let is_hello = matches!(&message, crate::p2p::P2pMessage::Hello { .. });
+                    match node.handle_message(&remote_id, message, &mut engine, &hasher, "miner") {
+                        Ok(outbound) => {
+                            if is_hello && logged_peers.insert(remote_id.to_string()) {
+                                if let Some(peer) = node.peer_summary(&remote_id) {
+                                    println!(
+                                        "Connected peer {} at height {}; {} peer(s) active",
+                                        peer.id,
+                                        peer.tip_height,
+                                        node.active_peer_count()
+                                    );
+                                }
+                            }
+                            for packet in outbound {
+                                transport
+                                    .send_framed(&packet.to, &packet.message)
+                                    .map_err(p2p_error)?;
+                            }
+                        }
+                        Err(error) => {
+                            let points = match &error {
+                                P2pError::InvalidTransaction(_) | P2pError::Chain(_) => {
+                                    PENALTY_INVALID_DATA
+                                }
+                                _ => PENALTY_PROTOCOL_VIOLATION,
+                            };
+                            let banned = transport.record_violation(&remote_id, points);
+                            eprintln!(
+                                "Rejected message from peer {remote_id} (banned={banned}): {error}"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("P2P receive failed for {transport_peer}: {error}"),
+            }
+        }
+
+        for (remote_id, _) in &peer_specs {
+            if transport.is_connected(remote_id) {
+                reconnect_attempts.remove(remote_id);
+                continue;
+            }
+            let should_retry = reconnect_attempts
+                .get(remote_id)
+                .map_or(true, |last_attempt| {
+                    last_attempt.elapsed() >= Duration::from_secs(5)
+                });
+            if should_retry {
+                reconnect_attempts.insert(remote_id.clone(), Instant::now());
+                match transport.reconnect_peer(remote_id) {
+                    Ok(()) => {
+                        transport
+                            .send_framed(remote_id, &node.hello())
+                            .map_err(p2p_error)?;
+                    }
+                    Err(error) => eprintln!("Could not reconnect to peer {remote_id}: {error}"),
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn parse_peer_specs(value: &str) -> Result<Vec<(String, SocketAddr)>, RpcError> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_ids = HashSet::new();
+    value
+        .split(',')
+        .map(|entry| {
+            let (peer_id, address) = entry.split_once('@').ok_or_else(|| {
+                RpcError::InvalidArgument(
+                    "each --peers entry must use the format <ID>@<ADDRESS>".into(),
+                )
+            })?;
+            if peer_id.trim().is_empty() {
+                return Err(RpcError::InvalidArgument(
+                    "peer ID in --peers must not be empty".into(),
+                ));
+            }
+            let peer_id = peer_id.trim();
+            if !seen_ids.insert(peer_id.to_string()) {
+                return Err(RpcError::InvalidArgument(format!(
+                    "duplicate peer ID in --peers: {peer_id}"
+                )));
+            }
+            let address = address.parse::<SocketAddr>().map_err(|error| {
+                RpcError::InvalidArgument(format!("invalid peer address: {error}"))
+            })?;
+            Ok((peer_id.to_string(), address))
+        })
+        .collect()
+}
+
+fn p2p_error(error: P2pError) -> RpcError {
+    RpcError::P2p(error.to_string())
 }
 
 fn parse_options(args: &[String]) -> Result<HashMap<String, String>, RpcError> {
@@ -643,7 +861,19 @@ fn unix_timestamp() -> Result<u64, RpcError> {
 }
 
 fn usage() -> String {
-    "usage: sul-node <status|balance|send|mine|snapshot> [options] [--data-dir PATH]".into()
+    "usage: sul-node <status|balance|send|mine|snapshot|run> [options] [--data-dir PATH]".into()
+}
+
+fn command_usage(command: &str) -> String {
+    match command {
+        "status" => "usage: sul-node status [--data-dir PATH]".into(),
+        "balance" => "usage: sul-node balance --account <ID> [--data-dir PATH]".into(),
+        "send" => "usage: sul-node send --from <ID> --to <ID> --amount-sul <SUL> --secret-key <HEX> [--occupancy-ppm <PPM>] [--data-dir PATH]".into(),
+        "mine" => "usage: sul-node mine --miner <ID> [--occupancy-ppm <PPM>] [--target <HEX64>] [--timestamp <SECS>] [--max-nonce-attempts <N>] [--data-dir PATH]".into(),
+        "snapshot" => "usage: sul-node snapshot [--data-dir PATH]".into(),
+        "run" => "usage: sul-node run --peer-id <ID> [--listen <ADDR>] [--peers <ID@ADDR,...>] [--data-dir PATH]".into(),
+        _ => usage(),
+    }
 }
 
 #[cfg(test)]
@@ -850,5 +1080,46 @@ mod tests {
     fn parses_exact_sul_amounts_and_rejects_excess_precision() {
         assert_eq!(parse_sul_amount("12.345").unwrap(), 1_234_500_000);
         assert!(parse_sul_amount("1.000000001").is_err());
+    }
+    #[test]
+    fn cli_help_and_data_dir_persist_mined_block_across_invocations() {
+        let directory =
+            std::env::temp_dir().join(format!("sul_cli_data_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let dir_str = directory.to_string_lossy().into_owned();
+
+        let help_out = run_node_cli(&["mine".into(), "--help".into()]).unwrap();
+        assert!(help_out.contains("usage: sul-node mine"));
+
+        let mine_out = run_node_cli(&[
+            "mine".into(),
+            "--miner".into(),
+            "miner_ops".into(),
+            "--timestamp".into(),
+            "1700000000".into(),
+            "--target".into(),
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
+            "--data-dir".into(),
+            dir_str.clone(),
+        ])
+        .unwrap();
+        assert!(mine_out.contains("height=0"));
+
+        let status_out = run_node_cli(&["status".into(), "--data-dir".into(), dir_str]).unwrap();
+        assert!(status_out.contains("height=0"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn run_help_and_peer_list_validation() {
+        let help = run_node_cli(&["run".into(), "--help".into()]).unwrap();
+        assert!(help.contains("sul-node run"));
+
+        let peers = parse_peer_specs("alpha@127.0.0.1:8333,beta@[::1]:8334").unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].0, "alpha");
+        assert!(parse_peer_specs("alpha@127.0.0.1:8333,alpha@127.0.0.1:8334").is_err());
+        assert!(parse_peer_specs("alpha@bad-address").is_err());
     }
 }
