@@ -445,4 +445,53 @@ mod tests {
         );
         assert_eq!(state.quarter_discounts, summary.total_tx_discounts);
     }
+
+    #[test]
+    fn prolonged_cycles_of_expansion_contraction_occupancy_and_convergence() {
+        use crate::monetary::{MonetaryState, OCCUPANCY_SCALE};
+
+        let mut node_a = MonetaryState::new(1_000, 125);
+        let mut node_b = MonetaryState::new(1_000, 125);
+
+        // Simula 8 trimestres alternando baixa atividade (expansão) e pico de atividade (queima/contração)
+        for quarter in 0..8usize {
+            let high_activity = quarter % 2 == 1;
+            let occ = if high_activity {
+                (OCCUPANCY_SCALE * 4) / 5
+            } else {
+                OCCUPANCY_SCALE / 10
+            };
+            let tx_amount = if high_activity {
+                25 * ATOMIC_UNITS_PER_SUL
+            } else {
+                2 * ATOMIC_UNITS_PER_SUL
+            };
+            let extra_discount = if high_activity {
+                5 * ATOMIC_UNITS_PER_SUL
+            } else {
+                0
+            };
+
+            // 64 blocos por trimestre no teste rápido para manter execução ágil
+            for _ in 0..64 {
+                let amounts = vec![tx_amount, tx_amount];
+                let sum_a = node_a
+                    .process_block_with_discounts(&amounts, extra_discount, occ)
+                    .unwrap();
+                let sum_b = node_b
+                    .process_block_with_discounts(&amounts, extra_discount, occ)
+                    .unwrap();
+                assert_eq!(sum_a, sum_b);
+            }
+
+            // Força virada de trimestre para exercitar atualização cíclica de emissão/queima
+            node_a.apply_counter_cyclical_policy();
+            node_b.apply_counter_cyclical_policy();
+
+            assert!(node_a.total_supply > 0);
+            assert_eq!(node_a.total_supply, node_b.total_supply);
+            assert_eq!(node_a.miner_reward_pool, node_b.miner_reward_pool);
+            assert_eq!(node_a.annual_emission_bps, node_b.annual_emission_bps);
+        }
+    }
 }

@@ -856,7 +856,7 @@ mod tests {
     use super::*;
     use crate::antispam::{solve_micro_pow, AntiSpamChallenge};
     use crate::ledger::{LedgerError, TransferTx};
-    use crate::monetary::OCCUPANCY_SCALE;
+    use crate::monetary::{MonetaryState, OCCUPANCY_SCALE};
     use crate::params::ATOMIC_UNITS_PER_SUL;
     use crate::pow_randomx::MockRandomXHasher;
 
@@ -1421,5 +1421,128 @@ mod tests {
             mempool.insert_tx(tx, &[]),
             Err(ChainEngineError::DuplicateTx(_))
         ));
+    }
+
+    #[test]
+    fn staged_multi_block_reorg_and_paginated_sync_converge() {
+        let seed = [0x31u8; 32];
+        let hasher = MockRandomXHasher;
+        let occ = OCCUPANCY_SCALE / 2;
+        let mut engine = ChainEngine::new(seed, 10_000_000, 125);
+
+        // Genesis credits "bob" on chain, so the account exists when reorganize_to replays from genesis.
+        let (gen_hdr, gen_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            0,
+            [0; 32],
+            compute_block_merkle_root(&[], "bob", occ),
+            1_700_000_000,
+            [0xFF; 32],
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: gen_hdr,
+                    reward_recipient: "bob".into(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                "bob",
+                occ,
+            )
+            .unwrap();
+
+        // Height 1 credits "alice" through the block reward, which replay restores.
+        let (pre_blk, pre_hash) =
+            empty_block_for(&hasher, &seed, 1, gen_hash, 1_700_000_120, "alice", occ);
+        engine.submit_block(pre_blk, &hasher, "alice", occ).unwrap();
+        let alice_reward = engine.state.ledger.balance_of("alice");
+        let transfer_amount_atomic = alice_reward / 2;
+        let transfer_discount = MonetaryState::calculate_tx_discount(transfer_amount_atomic, occ);
+        assert!(transfer_amount_atomic > 0);
+        assert!(alice_reward >= transfer_amount_atomic + transfer_discount);
+
+        let (canon_2, _canon_2_hash) =
+            empty_block_for(&hasher, &seed, 2, pre_hash, 1_700_000_240, "canon_m2", occ);
+        engine
+            .submit_block(canon_2, &hasher, "canon_m2", occ)
+            .unwrap();
+        let bob_before_reorg = engine.state.ledger.balance_of("bob");
+        assert!(bob_before_reorg > 0);
+        let transfer = TransferTx {
+            from: "alice".into(),
+            to: "bob".into(),
+            amount_atomic: transfer_amount_atomic,
+        };
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: pre_hash,
+            tx_digest: transfer.digest(),
+            amount_atomic: transfer.amount_atomic,
+            occupancy_ppm: occ,
+        };
+        let nonce = solve_micro_pow(&challenge);
+        let tx_b1 = HybridTx::Transparent {
+            tx: transfer,
+            challenge,
+            nonce,
+        };
+
+        let (fork_2, fork_2_hash) = {
+            let m = compute_block_merkle_root(std::slice::from_ref(&tx_b1), "fork_m2", occ);
+            let (h, hash) =
+                mine_valid_header(&hasher, &seed, 2, pre_hash, m, 1_700_000_241, [0xFF; 32]);
+            (
+                Block {
+                    header: h,
+                    reward_recipient: "fork_m2".into(),
+                    txs: vec![tx_b1],
+                },
+                hash,
+            )
+        };
+        let (fork_3, fork_3_hash) = empty_block_for(
+            &hasher,
+            &seed,
+            3,
+            fork_2_hash,
+            1_700_000_361,
+            "fork_m3",
+            occ,
+        );
+
+        engine.stage_block(fork_2, &hasher, occ).unwrap();
+        engine.stage_block(fork_3, &hasher, occ).unwrap();
+        let report = engine.activate_chain(fork_3_hash, &hasher).unwrap();
+
+        assert_eq!(engine.tip_hash(), Some(fork_3_hash));
+        assert_eq!(report.block_hash, fork_3_hash);
+        assert_eq!(
+            engine.state.ledger.balance_of("bob"),
+            bob_before_reorg + transfer_amount_atomic
+        );
+        assert_eq!(
+            engine.state.ledger.balance_of("alice"),
+            alice_reward - transfer_amount_atomic - transfer_discount
+        );
+
+        // Sincronização paginada em lotes de 1 bloco para um nó novo
+        let mut follower = ChainEngine::new(seed, 10_000_000, 125);
+        let mut locator: Vec<Hash256> = Vec::new();
+        loop {
+            let batch = engine.canonical_blocks_after(&locator, 1);
+            if batch.is_empty() {
+                break;
+            }
+            for info in batch {
+                let recipient = info.block.reward_recipient.clone();
+                follower
+                    .submit_block(info.block, &hasher, recipient, info.occupancy_ppm)
+                    .unwrap();
+                locator = vec![info.hash];
+            }
+        }
+        assert_eq!(follower.tip_hash(), engine.tip_hash());
+        assert_eq!(follower.current_tip_work(), engine.current_tip_work());
     }
 }

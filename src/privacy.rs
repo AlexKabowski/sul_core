@@ -1254,4 +1254,80 @@ mod tests {
             Err(PrivacyError::InvalidSigningData)
         ));
     }
+
+    #[test]
+    fn rejects_unknown_ring_member_and_bit_length_mismatch_in_range_proof() {
+        let wallet = StealthWalletKeys::from_seed(&[0xD1; 32]);
+        let amount = 80u128;
+        let secret = Scalar::from(19u64);
+        let (mut ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
+        let real_commitment = PedersenCommitment::commit(amount, 11);
+
+        let tx = build_confidential_tx(
+            vec![RingCtInput {
+                ring_members: ring.clone(),
+                pseudo_commitment: real_commitment,
+                key_image,
+            }],
+            &[11],
+            &[(wallet.public_address(), amount, [0x91; 32], 0)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0x92; 32]],
+            0,
+        )
+        .unwrap();
+
+        // Membro ausente do ValidOutputSet
+        let mut outputs = ValidOutputSet::new();
+        for member in &ring[1..] {
+            outputs.insert(*member, real_commitment);
+        }
+        assert!(matches!(
+            verify_confidential_tx_against_outputs(&tx, &KeyImageSet::new(), &outputs, 0),
+            Err(PrivacyError::UnknownRingMember(_))
+        ));
+
+        // Range proof com bit_length adulterado (64 em vez de 128)
+        let mut bad_bits_proof = tx.outputs[0].range_proof.clone();
+        bad_bits_proof.bit_length = 64;
+        assert!(!verify_range_proof(
+            &tx.outputs[0].commitment,
+            &bad_bits_proof
+        ));
+
+        // Evita warning caso ring não seja mutado adiante
+        ring[0][0] ^= 0;
+    }
+
+    #[test]
+    fn duplicate_key_image_in_spent_set_is_rejected() {
+        let wallet = StealthWalletKeys::from_seed(&[0xD2; 32]);
+        let amount = 40u128;
+        let secret = Scalar::from(23u64);
+        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
+        let commitment = PedersenCommitment::commit(amount, 15);
+
+        let tx = build_confidential_tx(
+            vec![RingCtInput {
+                ring_members: ring,
+                pseudo_commitment: commitment,
+                key_image,
+            }],
+            &[15],
+            &[(wallet.public_address(), amount, [0x93; 32], 0)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0x94; 32]],
+            0,
+        )
+        .unwrap();
+
+        let mut spent = KeyImageSet::new();
+        spent.insert(key_image).unwrap();
+        assert!(matches!(
+            verify_confidential_tx(&tx, &spent, 0),
+            Err(PrivacyError::DuplicateKeyImage(ki)) if ki == key_image
+        ));
+    }
 }
