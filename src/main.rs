@@ -6,15 +6,15 @@ use sul_core::monetary::{BlockSummary, MonetaryState, OCCUPANCY_SCALE};
 use sul_core::{params::*, rpc_cli};
 
 const POPULATION: u32 = 1_000_000;
-const INITIAL_SUPPLY_SUL: u128 = 100_000;
+const INITIAL_SUPPLY_DNK: u128 = 100_000;
 const INITIAL_EMISSION_BPS: u128 = 125;
 const SIMULATION_MONTHS: u64 = 18;
 const RETRACTION_TX_PER_DAY: u64 = 1_000;
 const HEATING_TX_PER_DAY: u64 = 30_000;
-const MIN_RETRACTION_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_SUL / 1_000;
-const MAX_RETRACTION_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_SUL / 100;
-const MIN_HEATING_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_SUL * 75 / 1_000;
-const MAX_HEATING_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_SUL * 99 / 1_000;
+const MIN_RETRACTION_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_DNK / 1_000;
+const MAX_RETRACTION_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_DNK / 100;
+const MIN_HEATING_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_DNK * 75 / 1_000;
+const MAX_HEATING_TX_AMOUNT: u128 = ATOMIC_UNITS_PER_DNK * 99 / 1_000;
 const RNG_SEED: u64 = 0x5355_4C5F_434F_5245;
 
 struct FastLedger {
@@ -247,24 +247,24 @@ fn verify_supply(ledger: &FastLedger, state: &MonetaryState) -> Result<(), Simul
     Ok(())
 }
 
-fn format_sul(atomic: u128) -> String {
+fn format_dnk(atomic: u128) -> String {
     format!(
         "{}.{:08}",
-        atomic / ATOMIC_UNITS_PER_SUL,
-        atomic % ATOMIC_UNITS_PER_SUL
+        atomic / ATOMIC_UNITS_PER_DNK,
+        atomic % ATOMIC_UNITS_PER_DNK
     )
 }
 
 fn run_simulation() -> Result<(), SimulationError> {
-    let total_supply = INITIAL_SUPPLY_SUL
-        .checked_mul(ATOMIC_UNITS_PER_SUL)
+    let total_supply = INITIAL_SUPPLY_DNK
+        .checked_mul(ATOMIC_UNITS_PER_DNK)
         .ok_or(SimulationError::ArithmeticOverflow)?;
     let blocks_to_simulate = BLOCKS_PER_MONTH
         .checked_mul(SIMULATION_MONTHS)
         .ok_or(SimulationError::ArithmeticOverflow)?;
     let retraction_blocks = BLOCKS_PER_QUARTER;
 
-    let mut state = MonetaryState::new(INITIAL_SUPPLY_SUL, INITIAL_EMISSION_BPS);
+    let mut state = MonetaryState::new(INITIAL_SUPPLY_DNK, INITIAL_EMISSION_BPS);
     let mut ledger = FastLedger::new(POPULATION);
     ledger.initialize_population(total_supply, POPULATION);
 
@@ -273,16 +273,16 @@ fn run_simulation() -> Result<(), SimulationError> {
     let mut total_transactions = 0u64;
     let mut total_pool_paid = 0u128;
 
-    println!("SUL simulation: {POPULATION} users, {SIMULATION_MONTHS} months, seed {RNG_SEED:#x}");
+    println!("Denax (DNK) simulation: {POPULATION} users, {SIMULATION_MONTHS} months, seed {RNG_SEED:#x}");
     println!(
         "Phases: 3 months of retraction ({RETRACTION_TX_PER_DAY} tx/day, occupancy 0.15), 15 months of heating ({HEATING_TX_PER_DAY} tx/day, occupancy 0.85)"
     );
     println!(
-        "Average amounts: retraction {} SUL, heating {} SUL",
-        format_sul((MIN_RETRACTION_TX_AMOUNT + MAX_RETRACTION_TX_AMOUNT) / 2),
-        format_sul((MIN_HEATING_TX_AMOUNT + MAX_HEATING_TX_AMOUNT) / 2)
+        "Average amounts: retraction {} DNK, heating {} DNK",
+        format_dnk((MIN_RETRACTION_TX_AMOUNT + MAX_RETRACTION_TX_AMOUNT) / 2),
+        format_dnk((MIN_HEATING_TX_AMOUNT + MAX_HEATING_TX_AMOUNT) / 2)
     );
-    println!("Initial supply: {} SUL\n", format_sul(state.total_supply));
+    println!("Initial supply: {} DNK\n", format_dnk(state.total_supply));
 
     for block in 0..blocks_to_simulate {
         let is_retraction = block < retraction_blocks;
@@ -337,13 +337,13 @@ fn run_simulation() -> Result<(), SimulationError> {
             println!(
                 "Quarter {}: discounts {}, emission reference {}, heated {}, burn {}/{}, rate {} bps, supply {}",
                 (block + 1) / BLOCKS_PER_QUARTER,
-                format_sul(state.quarter_discounts),
-                format_sul(quarterly_emission),
+                format_dnk(state.quarter_discounts),
+                format_dnk(quarterly_emission),
                 state.quarter_discounts >= quarterly_emission,
-                format_sul(state.quarter_burned),
-                format_sul(state.quarter_burn_budget),
+                format_dnk(state.quarter_burned),
+                format_dnk(state.quarter_burn_budget),
                 state.annual_emission_bps,
-                format_sul(state.total_supply)
+                format_dnk(state.total_supply)
             );
         }
 
@@ -358,9 +358,9 @@ fn run_simulation() -> Result<(), SimulationError> {
             };
             println!(
                 "End of {phase} phase: supply {}, accounts {}, miner {}, applied transactions {}, emission {} bps",
-                format_sul(state.total_supply),
-                format_sul(ledger.total_supply()?),
-                format_sul(ledger.balance_of(ledger.miner_id)?),
+                format_dnk(state.total_supply),
+                format_dnk(ledger.total_supply()?),
+                format_dnk(ledger.balance_of(ledger.miner_id)?),
                 total_transactions,
                 state.annual_emission_bps
             );
@@ -369,13 +369,13 @@ fn run_simulation() -> Result<(), SimulationError> {
 
     println!("\nFinal summary:");
     println!("Applied transactions: {total_transactions}");
-    println!("Pool payouts: {} SUL", format_sul(total_pool_paid));
-    println!("Monetary supply: {} SUL", format_sul(state.total_supply));
+    println!("Pool payouts: {} DNK", format_dnk(total_pool_paid));
+    println!("Monetary supply: {} DNK", format_dnk(state.total_supply));
     println!(
-        "Total account balance: {} SUL",
-        format_sul(ledger.total_supply()?)
+        "Total account balance: {} DNK",
+        format_dnk(ledger.total_supply()?)
     );
-    println!("Pending pool: {} SUL", format_sul(state.miner_reward_pool));
+    println!("Pending pool: {} DNK", format_dnk(state.miner_reward_pool));
 
     Ok(())
 }

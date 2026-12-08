@@ -1,5 +1,8 @@
-/// One SUL equals 100 million atomic units (8 decimal places).
-pub const ATOMIC_UNITS_PER_SUL: u128 = 100_000_000;
+/// One Denax (DNK) equals 100 million atomic units (8 decimal places).
+pub const ATOMIC_UNITS_PER_DNK: u128 = 100_000_000;
+
+/// Legacy Rust name kept for source compatibility. It has the same scale as DNK.
+pub const ATOMIC_UNITS_PER_SUL: u128 = ATOMIC_UNITS_PER_DNK;
 
 /// Target interval between blocks, in seconds.
 pub const BLOCK_TIME_SECONDS: u64 = 120;
@@ -40,8 +43,8 @@ pub const BLOCKS_PER_YEAR: u64 = BLOCKS_PER_MONTH * MONTHS_PER_YEAR;
 /// Miner reward smoothing window, in blocks.
 pub const REWARD_SMOOTHING_WINDOW: u128 = 144;
 
-/// Maximum discount per transaction: 0.25 SUL.
-pub const MAX_TX_DISCOUNT_ATOMIC: u128 = ATOMIC_UNITS_PER_SUL / 4;
+/// Maximum discount per transaction: 0.25 DNK.
+pub const MAX_TX_DISCOUNT_ATOMIC: u128 = ATOMIC_UNITS_PER_DNK / 4;
 
 /// Discount-rate limits in basis points (1 basis point = 0.01%).
 /// 0.05% is 5 basis points; 0.25% is 25.

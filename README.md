@@ -15,6 +15,8 @@ To ensure technical rigor and institutional clarity, the ecosystem separates the
 * **`sul_core` (The Kernel):** The Rust-based consensus and state execution engine (`MonetaryState`). It processes transactions, tracks network occupancy moving averages, and enforces deterministic issuance and burn rules using integer arithmetic.
 * **Denax — Ticker `DNK` (The Native Currency):** The monetary asset circulating on `sul_core`. The name **Denax** combines the classical Roman *denarius* (unit of account and measure) with **X** (dynamic network scaling), while the ticker **`DNK`** pays tribute to **Milton Friedman’s *k*-percent rule**, anchoring the protocol to a strict annual expansion cap.
 
+In short: **SUL** and `sul_core` identify the technical kernel, crate, consensus, privacy, state, persistence, networking, and architecture; **Denax (`DNK`)** is the public transaction currency and unit shown by CLI/RPC formatting.
+
 ---
 
 ## Economic Foundations

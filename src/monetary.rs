@@ -52,9 +52,9 @@ pub struct DaySummary {
 }
 
 impl MonetaryState {
-    /// Creates the initial state from the supply in SUL.
-    pub fn new(initial_supply_sul: u128, initial_emission_bps: u128) -> Self {
-        let initial_atomic = initial_supply_sul.saturating_mul(ATOMIC_UNITS_PER_SUL);
+    /// Creates the initial state from the supply in Denax (DNK).
+    pub fn new(initial_supply_dnk: u128, initial_emission_bps: u128) -> Self {
+        let initial_atomic = initial_supply_dnk.saturating_mul(ATOMIC_UNITS_PER_DNK);
         let emission_bps = clamp_emission_bps(initial_emission_bps);
 
         let mut state = Self {
@@ -121,7 +121,7 @@ impl MonetaryState {
         MIN_DISCOUNT_BPS + delta
     }
 
-    /// Calculates the transaction discount, capped at 0.25 SUL.
+    /// Calculates the transaction discount, capped at 0.25 DNK.
     pub fn calculate_tx_discount(amount_atomic: u128, occupancy_ppm: u128) -> u128 {
         let bps = Self::current_discount_bps(occupancy_ppm);
         let raw_discount = mul_div(amount_atomic, bps, BPS_SCALE);

@@ -17,7 +17,7 @@ use crate::p2p::{
     P2pError, P2pNode, TcpPeerTransport, DEFAULT_TCP_TIMEOUT_MS, PENALTY_INVALID_DATA,
     PENALTY_PROTOCOL_VIOLATION,
 };
-use crate::params::ATOMIC_UNITS_PER_SUL;
+use crate::params::ATOMIC_UNITS_PER_DNK;
 use crate::persistence::{DiskStore, PersistenceError};
 use crate::pow_randomx::{
     BlockHeader, ChainWork, ConsensusError, Hash256, RandomXHasher, RealRandomXHasher,
@@ -26,7 +26,8 @@ use crate::privacy::verify_confidential_tx_against_outputs;
 
 pub const DEFAULT_DATA_DIRECTORY: &str = ".sul-node";
 pub const DEFAULT_GENESIS_SEED: Hash256 = [0x53; 32];
-pub const DEFAULT_INITIAL_SUPPLY_SUL: u128 = 1_000;
+pub const DEFAULT_INITIAL_SUPPLY_DNK: u128 = 1_000;
+pub const DEFAULT_INITIAL_SUPPLY_SUL: u128 = DEFAULT_INITIAL_SUPPLY_DNK;
 pub const DEFAULT_INITIAL_EMISSION_BPS: u128 = 125;
 pub const DEFAULT_OCCUPANCY_PPM: u128 = 500_000;
 pub const DEFAULT_MAX_NONCE_ATTEMPTS: u64 = 1_000_000;
@@ -45,6 +46,7 @@ pub struct NodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceInfo {
     pub atomic_units: u128,
+    pub dnk: String,
     pub sul: String,
 }
 
@@ -142,7 +144,8 @@ impl<'a> NodeRpc<'a> {
         let atomic_units = self.balance_atomic(account);
         BalanceInfo {
             atomic_units,
-            sul: format_sul(atomic_units),
+            dnk: format_dnk(atomic_units),
+            sul: format_dnk(atomic_units),
         }
     }
 
@@ -379,14 +382,21 @@ pub fn run_cli_args<H: RandomXHasher>(
             }
             let balance = rpc.balance(account);
             Ok(format!(
-                "account={account}\nbalance_sul={}\nbalance_atomic={}",
-                balance.sul, balance.atomic_units
+                "account={account}\nbalance_dnk={}\nbalance_atomic={}",
+                balance.dnk, balance.atomic_units
             ))
         }
         "send" => {
             reject_unknown_options(
                 &options,
-                &["from", "to", "amount-sul", "occupancy-ppm", "secret-key"],
+                &[
+                    "from",
+                    "to",
+                    "amount-dnk",
+                    "amount-sul",
+                    "occupancy-ppm",
+                    "secret-key",
+                ],
             )?;
             let from = required_option(&options, "from")?.to_string();
             let to = required_option(&options, "to")?.to_string();
@@ -395,7 +405,13 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "--from and --to must not be empty".into(),
                 ));
             }
-            let amount_atomic = parse_sul_amount(required_option(&options, "amount-sul")?)?;
+            let amount_value = options
+                .get("amount-dnk")
+                .or_else(|| options.get("amount-sul"))
+                .ok_or_else(|| {
+                    RpcError::InvalidArgument("missing required option --amount-dnk".into())
+                })?;
+            let amount_atomic = parse_dnk_amount(amount_value)?;
             let occupancy_ppm = optional_u128(&options, "occupancy-ppm", DEFAULT_OCCUPANCY_PPM)?;
             if occupancy_ppm > OCCUPANCY_SCALE {
                 return Err(RpcError::InvalidArgument(format!(
@@ -516,7 +532,7 @@ pub fn run_node_cli(args: &[String]) -> Result<String, RpcError> {
         Ok(engine) => engine,
         Err(PersistenceError::MissingFile(_)) => ChainEngine::new(
             DEFAULT_GENESIS_SEED,
-            DEFAULT_INITIAL_SUPPLY_SUL,
+            DEFAULT_INITIAL_SUPPLY_DNK,
             DEFAULT_INITIAL_EMISSION_BPS,
         ),
         Err(error) => return Err(RpcError::Persistence(error)),
@@ -543,7 +559,7 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
         Ok(engine) => engine,
         Err(PersistenceError::MissingFile(_)) => ChainEngine::new(
             DEFAULT_GENESIS_SEED,
-            DEFAULT_INITIAL_SUPPLY_SUL,
+            DEFAULT_INITIAL_SUPPLY_DNK,
             DEFAULT_INITIAL_EMISSION_BPS,
         ),
         Err(error) => return Err(RpcError::Persistence(error)),
@@ -768,7 +784,7 @@ fn optional_u128(
         .unwrap_or(Ok(default))
 }
 
-fn parse_sul_amount(value: &str) -> Result<u128, RpcError> {
+fn parse_dnk_amount(value: &str) -> Result<u128, RpcError> {
     let mut parts = value.split('.');
     let whole = parts.next().unwrap_or_default();
     let fraction = parts.next();
@@ -782,12 +798,12 @@ fn parse_sul_amount(value: &str) -> Result<u128, RpcError> {
         })
     {
         return Err(RpcError::InvalidArgument(
-            "amount must be a non-negative SUL decimal with at most 8 fractional digits".into(),
+            "amount must be a non-negative DNK decimal with at most 8 fractional digits".into(),
         ));
     }
     let whole = whole
         .parse::<u128>()
-        .map_err(|error| RpcError::InvalidArgument(format!("invalid SUL amount: {error}")))?;
+        .map_err(|error| RpcError::InvalidArgument(format!("invalid DNK amount: {error}")))?;
     let fractional = fraction
         .map(|digits| {
             format!("{digits:0<8}").parse::<u128>().map_err(|error| {
@@ -797,7 +813,7 @@ fn parse_sul_amount(value: &str) -> Result<u128, RpcError> {
         .transpose()?
         .unwrap_or(0);
     whole
-        .checked_mul(ATOMIC_UNITS_PER_SUL)
+        .checked_mul(ATOMIC_UNITS_PER_DNK)
         .and_then(|amount| amount.checked_add(fractional))
         .filter(|amount| *amount > 0)
         .ok_or_else(|| RpcError::InvalidArgument("amount is zero or overflows".into()))
@@ -841,11 +857,11 @@ fn take_data_directory(args: &[String]) -> Result<(Vec<String>, PathBuf), RpcErr
     ))
 }
 
-fn format_sul(atomic_units: u128) -> String {
+fn format_dnk(atomic_units: u128) -> String {
     format!(
         "{}.{:08}",
-        atomic_units / ATOMIC_UNITS_PER_SUL,
-        atomic_units % ATOMIC_UNITS_PER_SUL
+        atomic_units / ATOMIC_UNITS_PER_DNK,
+        atomic_units % ATOMIC_UNITS_PER_DNK
     )
 }
 
@@ -868,7 +884,7 @@ fn command_usage(command: &str) -> String {
     match command {
         "status" => "usage: sul-node status [--data-dir PATH]".into(),
         "balance" => "usage: sul-node balance --account <ID> [--data-dir PATH]".into(),
-        "send" => "usage: sul-node send --from <ID> --to <ID> --amount-sul <SUL> --secret-key <HEX> [--occupancy-ppm <PPM>] [--data-dir PATH]".into(),
+        "send" => "usage: sul-node send --from <ID> --to <ID> --amount-dnk <DNK> --secret-key <HEX> [--occupancy-ppm <PPM>] [--data-dir PATH]".into(),
         "mine" => "usage: sul-node mine --miner <ID> [--occupancy-ppm <PPM>] [--target <HEX64>] [--timestamp <SECS>] [--max-nonce-attempts <N>] [--data-dir PATH]".into(),
         "snapshot" => "usage: sul-node snapshot [--data-dir PATH]".into(),
         "run" => "usage: sul-node run --peer-id <ID> [--listen <ADDR>] [--peers <ID@ADDR,...>] [--data-dir PATH]".into(),
@@ -883,7 +899,7 @@ mod tests {
     use crate::pow_randomx::{MockRandomXHasher, MAX_DIFFICULTY_TARGET};
 
     fn sample_tx(occupancy_ppm: u128) -> HybridTx {
-        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_DNK);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: transfer.digest(),
@@ -905,14 +921,14 @@ mod tests {
         engine
             .state
             .ledger
-            .set_balance(alice.clone(), ATOMIC_UNITS_PER_SUL * 7);
+            .set_balance(alice.clone(), ATOMIC_UNITS_PER_DNK * 7);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
 
         let status = rpc.status();
         assert_eq!(status.height, None);
         assert_eq!(status.mempool_len, 0);
-        assert_eq!(rpc.balance(&alice).sul, "7.00000000");
+        assert_eq!(rpc.balance(&alice).dnk, "7.00000000");
 
         let output = run_cli_args(&["status".into()], &mut rpc, &hasher).unwrap();
         assert!(output.contains("height=none"));
@@ -930,7 +946,7 @@ mod tests {
                 alice.clone(),
                 "--to".into(),
                 bob,
-                "--amount-sul".into(),
+                "--amount-dnk".into(),
                 "0.1".into(),
                 "--secret-key".into(),
                 test_signing_key(1)
@@ -954,11 +970,11 @@ mod tests {
         engine
             .state
             .ledger
-            .set_balance(alice.clone(), 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(alice.clone(), 5 * ATOMIC_UNITS_PER_DNK);
         engine
             .state
             .ledger
-            .set_balance(bob.clone(), 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(bob.clone(), 5 * ATOMIC_UNITS_PER_DNK);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
 
@@ -977,8 +993,8 @@ mod tests {
         assert_eq!(mined.height, 0);
         assert_eq!(mined.transaction_count, 1);
         assert_eq!(rpc.status().mempool_len, 0);
-        assert!(rpc.balance_atomic(&alice) < 5 * ATOMIC_UNITS_PER_SUL);
-        assert!(rpc.balance_atomic(&bob) > 5 * ATOMIC_UNITS_PER_SUL);
+        assert!(rpc.balance_atomic(&alice) < 5 * ATOMIC_UNITS_PER_DNK);
+        assert!(rpc.balance_atomic(&bob) > 5 * ATOMIC_UNITS_PER_DNK);
 
         let output = run_cli_args(
             &[
@@ -1003,11 +1019,11 @@ mod tests {
         engine
             .state
             .ledger
-            .set_balance(alice, 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(alice, 5 * ATOMIC_UNITS_PER_DNK);
         engine
             .state
             .ledger
-            .set_balance(bob, 5 * ATOMIC_UNITS_PER_SUL);
+            .set_balance(bob, 5 * ATOMIC_UNITS_PER_DNK);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
         rpc.submit_tx(sample_tx(DEFAULT_OCCUPANCY_PPM)).unwrap();
@@ -1077,9 +1093,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_exact_sul_amounts_and_rejects_excess_precision() {
-        assert_eq!(parse_sul_amount("12.345").unwrap(), 1_234_500_000);
-        assert!(parse_sul_amount("1.000000001").is_err());
+    fn parses_exact_dnk_amounts_and_rejects_excess_precision() {
+        assert_eq!(parse_dnk_amount("12.345").unwrap(), 1_234_500_000);
+        assert!(parse_dnk_amount("1.000000001").is_err());
     }
     #[test]
     fn cli_help_and_data_dir_persist_mined_block_across_invocations() {
