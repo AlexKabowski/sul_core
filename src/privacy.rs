@@ -374,7 +374,7 @@ impl ConfidentialTx {
     }
 }
 
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeyImageSet {
     spent: HashSet<Key32>,
 }

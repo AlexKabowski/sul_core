@@ -1610,4 +1610,188 @@ mod tests {
         assert_eq!(follower.tip_hash(), engine.tip_hash());
         assert_eq!(follower.current_tip_work(), engine.current_tip_work());
     }
+    #[test]
+    fn failed_branch_reorg_rolls_back_spent_key_images_and_insufficient_balance() {
+        let genesis = [0x44u8; 32];
+        let hasher = MockRandomXHasher;
+        let target = [0xFFu8; 32];
+        let occ = OCCUPANCY_SCALE / 2;
+
+        let mut engine = ChainEngine::new(genesis, 1_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        engine
+            .state
+            .ledger
+            .set_balance(sender.clone(), 5 * ATOMIC_UNITS_PER_SUL);
+        engine
+            .state
+            .ledger
+            .set_balance(receiver, ATOMIC_UNITS_PER_SUL);
+
+        let (gen_hdr, gen_hash) = mine_valid_header(
+            &hasher,
+            &genesis,
+            0,
+            [0; 32],
+            compute_block_merkle_root(&[], "miner_gen", occ),
+            1_700_000_000,
+            target,
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: gen_hdr,
+                    reward_recipient: "miner_gen".into(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                "miner_gen",
+                occ,
+            )
+            .unwrap();
+
+        let (canon_1, _) = empty_block_for(
+            &hasher,
+            &genesis,
+            1,
+            gen_hash,
+            1_700_000_120,
+            "miner_c1",
+            occ,
+        );
+        engine
+            .submit_block(canon_1, &hasher, "miner_c1", occ)
+            .unwrap();
+
+        let tip_before = engine.tip_hash();
+        let work_before = engine.current_tip_work();
+        let state_before = engine.state.clone();
+
+        // Ramo concorrente tenta transferir mais SUL do que a conta 1 possui.
+        let overdraw_tx = make_tx(1, 2, 500, gen_hash, occ);
+        let fork_merkle =
+            compute_block_merkle_root(std::slice::from_ref(&overdraw_tx), "miner_f1", occ);
+        let (fork_1_hdr, fork_1_hash) = mine_valid_header(
+            &hasher,
+            &genesis,
+            1,
+            gen_hash,
+            fork_merkle,
+            1_700_000_121,
+            target,
+        );
+        assert!(matches!(
+            engine.submit_block(
+                Block {
+                    header: fork_1_hdr,
+                    reward_recipient: "miner_f1".into(),
+                    txs: vec![overdraw_tx],
+                },
+                &hasher,
+                "miner_f1",
+                occ,
+            ),
+            Err(ChainEngineError::ReorgFailed(_))
+        ));
+
+        let (fork_2, _) = empty_block_for(
+            &hasher,
+            &genesis,
+            2,
+            fork_1_hash,
+            1_700_000_241,
+            "miner_f2",
+            occ,
+        );
+        let result = engine.submit_block(fork_2, &hasher, "miner_f2", occ);
+        assert!(result.is_err());
+
+        assert_eq!(engine.tip_hash(), tip_before);
+        assert_eq!(engine.current_tip_work(), work_before);
+        assert_eq!(engine.state.ledger.balances, state_before.ledger.balances);
+        assert_eq!(engine.state.monetary, state_before.monetary);
+        assert_eq!(engine.state.spent_key_images, state_before.spent_key_images);
+    }
+
+    #[test]
+    fn mempool_prunes_stale_anchors_outside_window_on_block_submission() {
+        let seed = [0x55u8; 32];
+        let hasher = MockRandomXHasher;
+        let occ = OCCUPANCY_SCALE / 2;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+
+        let (gen_hdr, gen_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            0,
+            [0; 32],
+            compute_block_merkle_root(&[], "miner_gen", occ),
+            1_700_000_000,
+            [0xFF; 32],
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: gen_hdr,
+                    reward_recipient: "miner_gen".into(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                "miner_gen",
+                occ,
+            )
+            .unwrap();
+
+        let stale_tx = make_tx(1, 2, 1, gen_hash, occ);
+        let recent = engine.recent_block_hashes();
+        engine.mempool.insert_tx(stale_tx, &recent).unwrap();
+        assert_eq!(engine.mempool.len(), 1);
+
+        let mut prev_hash = gen_hash;
+        let mut ts = 1_700_000_000u64;
+        let blocks_needed = (ANTI_SPAM_ANCHOR_WINDOW_BLOCKS as u64) + 2;
+        for height in 1..=blocks_needed {
+            ts += 120;
+            let (blk, h) = empty_block(&hasher, &seed, height, prev_hash, ts, occ);
+            engine.submit_block(blk, &hasher, "miner", occ).unwrap();
+            prev_hash = h;
+        }
+
+        assert_eq!(engine.mempool.len(), 0);
+        let updated_recent = engine.recent_block_hashes();
+        let expired_retry = make_tx(1, 2, 1, gen_hash, occ);
+        assert!(matches!(
+            engine.mempool.insert_tx(expired_retry, &updated_recent),
+            Err(ChainEngineError::InvalidAnchorWindow)
+        ));
+
+        let reorg_stale_tx = make_tx(1, 2, 1, prev_hash, occ);
+        engine
+            .mempool
+            .insert_tx(reorg_stale_tx, &updated_recent)
+            .unwrap();
+        assert_eq!(engine.mempool.len(), 1);
+
+        let mut fork_parent = gen_hash;
+        for height in 1..=blocks_needed + 1 {
+            let timestamp = 1_700_000_001 + height * 120;
+            let (block, hash) = empty_block_for(
+                &hasher,
+                &seed,
+                height,
+                fork_parent,
+                timestamp,
+                "fork_miner",
+                occ,
+            );
+            engine.stage_block(block, &hasher, occ).unwrap();
+            fork_parent = hash;
+        }
+
+        engine.activate_chain(fork_parent, &hasher).unwrap();
+        assert_eq!(engine.tip_hash(), Some(fork_parent));
+        assert!(!engine.recent_block_hashes().contains(&prev_hash));
+        assert_eq!(engine.mempool.len(), 0);
+    }
 }
