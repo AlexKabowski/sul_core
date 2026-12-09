@@ -336,7 +336,7 @@ mod tests {
 
         let occupancy_ppm = OCCUPANCY_SCALE / 2;
         let amount = 10 * ATOMIC_UNITS_PER_SUL;
-        let discount = MonetaryState::calculate_tx_discount(amount, occupancy_ppm);
+        let discount = crate::params::MAX_TX_DISCOUNT_ATOMIC;
         let prev_block_hash = [0u8; 32];
 
         let transfer_tx = test_transfer(1, 2, amount);

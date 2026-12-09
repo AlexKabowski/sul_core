@@ -839,6 +839,14 @@ impl ChainEngine {
     }
 
     fn validate_header_consensus(&self, header: &BlockHeader) -> Result<(), ChainEngineError> {
+        if header.version != crate::pow_randomx::BLOCK_HEADER_VERSION_V1 {
+            return Err(ConsensusError::UnsupportedHeaderVersion {
+                expected: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
+                actual: header.version,
+            }
+            .into());
+        }
+
         if header.height == 0 {
             let hash = header.structural_digest();
             let conflicting_genesis = self
@@ -1793,5 +1801,45 @@ mod tests {
         assert_eq!(engine.tip_hash(), Some(fork_parent));
         assert!(!engine.recent_block_hashes().contains(&prev_hash));
         assert_eq!(engine.mempool.len(), 0);
+    }
+    #[test]
+    fn stage_and_submit_reject_unsupported_header_version() {
+        let seed = [0x66u8; 32];
+        let hasher = MockRandomXHasher;
+        let occ = OCCUPANCY_SCALE / 2;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+
+        let invalid_version_block = Block {
+            header: BlockHeader {
+                version: 99,
+                height: 0,
+                prev_block_hash: [0; 32],
+                merkle_root: compute_block_merkle_root(&[], "miner", occ),
+                timestamp: 1_700_000_000,
+                difficulty_target: [0xFF; 32],
+                nonce: 0,
+            },
+            reward_recipient: "miner".into(),
+            txs: Vec::new(),
+        };
+
+        assert!(matches!(
+            engine.submit_block(invalid_version_block.clone(), &hasher, "miner", occ),
+            Err(ChainEngineError::Consensus(
+                ConsensusError::UnsupportedHeaderVersion {
+                    expected: 1,
+                    actual: 99,
+                }
+            ))
+        ));
+        assert!(matches!(
+            engine.stage_block(invalid_version_block, &hasher, occ),
+            Err(ChainEngineError::Consensus(
+                ConsensusError::UnsupportedHeaderVersion {
+                    expected: 1,
+                    actual: 99,
+                }
+            ))
+        ));
     }
 }

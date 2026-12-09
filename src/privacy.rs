@@ -179,7 +179,7 @@ impl fmt::Display for PrivacyError {
                 max_allowed,
             } => write!(
                 f,
-                "invalid discount ({provided} atomic units; maximum allowed {max_allowed})"
+                "confidential fee must equal {max_allowed} atomic units (got {provided})"
             ),
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow in the privacy layer"),
             Self::InvalidSigningData => write!(f, "invalid ring signing data"),
@@ -610,7 +610,7 @@ fn lsag_challenge(
     commitment_left: &RistrettoPoint,
 ) -> Scalar {
     hash_to_scalar(
-        b"SUL_LINKABLE_COMMITMENT_RING_CHALLENGE_V1",
+        b"SUL_LINKABLE_COMMITMENT_RING_CHALLENGE_V2",
         &[
             message,
             pseudo_commitment,
@@ -873,6 +873,7 @@ fn verify_lsag(input: &RingCtInput, message: &Key32, signature: &RingSignature) 
 
 /// Builds a confidential transaction.
 /// Each LSAG seed is combined with fresh operating-system entropy.
+/// The discount must equal the consensus maximum, regardless of output values.
 pub fn build_confidential_tx(
     inputs: Vec<RingCtInput>,
     input_blindings: &[u128],
@@ -893,6 +894,12 @@ pub fn build_confidential_tx(
         || inputs.len() != lsag_rng_seeds.len()
     {
         return Err(PrivacyError::InvalidSigningData);
+    }
+    if discount_atomic != MAX_TX_DISCOUNT_ATOMIC {
+        return Err(PrivacyError::InvalidDiscount {
+            provided: discount_atomic,
+            max_allowed: MAX_TX_DISCOUNT_ATOMIC,
+        });
     }
 
     outputs_spec
@@ -951,10 +958,8 @@ pub fn build_confidential_tx(
 
 /// Validates commitments, Bulletproof range proofs, and LSAG signatures.
 ///
-/// Because output values are confidential, consensus cannot verify the occupancy-adjusted
-/// minimum discount without an additional ZK proof. Until that proof exists, the current policy
-/// deliberately enforces only the explicit maximum discount and the homomorphic balance
-/// commitment; it does not enforce a minimum discount, regardless of `occupancy_ppm`.
+/// Consensus requires the maximum discount as a fixed fee, independent of confidential output
+/// values. The occupancy parameter is retained for API compatibility.
 pub fn verify_confidential_tx(
     tx: &ConfidentialTx,
     spent_images: &KeyImageSet,
@@ -963,7 +968,7 @@ pub fn verify_confidential_tx(
     if tx.inputs.is_empty() || tx.outputs.is_empty() {
         return Err(PrivacyError::EmptyInputsOrOutputs);
     }
-    if tx.discount_atomic > MAX_TX_DISCOUNT_ATOMIC {
+    if tx.discount_atomic != MAX_TX_DISCOUNT_ATOMIC {
         return Err(PrivacyError::InvalidDiscount {
             provided: tx.discount_atomic,
             max_allowed: MAX_TX_DISCOUNT_ATOMIC,
@@ -1086,54 +1091,10 @@ mod tests {
     }
 
     #[test]
-    fn confidential_tx_verifies_stealth_range_proofs_balance_and_lsag() {
-        let wallet = StealthWalletKeys::from_seed(&[0x42; 32]);
-        let address = wallet.public_address();
-        let amount = 123_456_789_012_345_678_901u128;
-        let discount = 10u128;
-        let input_blinding = 0x9988_7766_5544_3322u128;
-        let signer_secret = Scalar::from(0x33u64);
-        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(signer_secret);
-        let pseudo_commitment = PedersenCommitment::commit(amount + discount, input_blinding);
-        let input = ring_input(ring, signer_index, pseudo_commitment, key_image);
-        let tx = build_confidential_tx(
-            vec![input],
-            &[input_blinding],
-            &[0],
-            &[(address, amount, [0x77; 32], 12345)],
-            &[signer_index],
-            &[signer_priv],
-            &[[0x88; 32]],
-            discount,
-        )
-        .unwrap();
-        let spent = KeyImageSet::new();
-        verify_confidential_tx(&tx, &spent, 0).unwrap();
-        let one_time_priv = wallet.scan_output(&tx.outputs[0]).unwrap();
-        assert_eq!(
-            public_key(&scalar_from_canonical_bytes(&one_time_priv).unwrap()),
-            tx.outputs[0].one_time_pub
-        );
-        assert!(StealthWalletKeys::from_seed(&[0x43; 32])
-            .scan_output(&tx.outputs[0])
-            .is_none());
-
-        let mut changed = tx.clone();
-        changed.discount_atomic += 1;
-        assert!(verify_confidential_tx(&changed, &spent, 0).is_err());
-        let mut bad_signature = tx.clone();
-        bad_signature.signature.inputs[0].responses[0].spend[0] ^= 1;
-        assert!(matches!(
-            verify_confidential_tx(&bad_signature, &spent, 0),
-            Err(PrivacyError::InvalidRingSignature)
-        ));
-    }
-
-    #[test]
     fn invalid_range_proof_and_key_image_are_rejected() {
         let wallet = StealthWalletKeys::from_seed(&[0x42; 32]);
         let amount = 50u128;
-        let discount = 2u128;
+        let discount = MAX_TX_DISCOUNT_ATOMIC;
         let secret = Scalar::from(7u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
         let pseudo_commitment = PedersenCommitment::commit(amount + discount, 9);
@@ -1164,7 +1125,7 @@ mod tests {
         let (first_ring, first_image, first_index, first_priv) = ring_and_signer(first_secret);
         let (second_ring, second_image, second_index, second_priv) = ring_and_signer(second_secret);
         let first_pseudo_commitment = PedersenCommitment::commit(20, 3);
-        let second_pseudo_commitment = PedersenCommitment::commit(32, 6);
+        let second_pseudo_commitment = PedersenCommitment::commit(30 + MAX_TX_DISCOUNT_ATOMIC, 6);
         let tx = build_confidential_tx(
             vec![
                 ring_input(
@@ -1186,7 +1147,7 @@ mod tests {
             &[first_index, second_index],
             &[first_priv, second_priv],
             &[[0x44; 32], [0x45; 32]],
-            2,
+            MAX_TX_DISCOUNT_ATOMIC,
         )
         .unwrap();
 
@@ -1204,11 +1165,14 @@ mod tests {
         let wallet = StealthWalletKeys::from_seed(&[0xA1; 32]);
         let secret = Scalar::from(21u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let pseudo_commitment = PedersenCommitment::commit(10, 2);
+        let amount = 10u128;
+        let discount = MAX_TX_DISCOUNT_ATOMIC;
+        let pseudo_commitment = PedersenCommitment::commit(amount + discount, 2);
+        let second_pseudo_commitment = PedersenCommitment::commit(amount, 2);
         let tx = build_confidential_tx(
             vec![
                 ring_input(ring.clone(), signer_index, pseudo_commitment, key_image),
-                ring_input(ring, signer_index, pseudo_commitment, key_image),
+                ring_input(ring, signer_index, second_pseudo_commitment, key_image),
             ],
             &[2, 2],
             &[0, 0],
@@ -1216,7 +1180,7 @@ mod tests {
             &[signer_index, signer_index],
             &[signer_priv.clone(), signer_priv],
             &[[0x23; 32], [0x24; 32]],
-            0,
+            discount,
         )
         .unwrap();
 
@@ -1242,10 +1206,10 @@ mod tests {
     fn every_ring_commitment_must_match_its_chain_output() {
         let wallet = StealthWalletKeys::from_seed(&[0xB1; 32]);
         let amount = 25u128;
-        let discount = 0u128;
+        let discount = MAX_TX_DISCOUNT_ATOMIC;
         let secret = Scalar::from(13u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let real_commitment = PedersenCommitment::commit(amount, 4);
+        let real_commitment = PedersenCommitment::commit(amount + discount, 4);
         let tx = build_confidential_tx(
             vec![ring_input(
                 ring.clone(),
@@ -1259,7 +1223,7 @@ mod tests {
             &[signer_index],
             &[signer_priv],
             &[[0x62; 32]],
-            discount,
+            MAX_TX_DISCOUNT_ATOMIC,
         )
         .unwrap();
 
@@ -1326,22 +1290,47 @@ mod tests {
         };
 
         assert_eq!(
-            make_tx(&[u128::MAX, 1], 0).unwrap_err(),
+            make_tx(&[u128::MAX, 1], MAX_TX_DISCOUNT_ATOMIC).unwrap_err(),
             PrivacyError::ArithmeticOverflow
         );
         assert_eq!(
-            make_tx(&[u128::MAX], 1).unwrap_err(),
+            make_tx(&[u128::MAX], MAX_TX_DISCOUNT_ATOMIC).unwrap_err(),
             PrivacyError::ArithmeticOverflow
         );
     }
+
+    #[test]
+    fn confidential_builder_rejects_non_maximum_discount() {
+        let wallet = StealthWalletKeys::from_seed(&[0xB3; 32]);
+        let input = ring_input(Vec::new(), 0, PedersenCommitment::zero(), [0; 32]);
+
+        assert_eq!(
+            build_confidential_tx(
+                vec![input],
+                &[0],
+                &[0],
+                &[(wallet.public_address(), 1, [0x03; 32], 0)],
+                &[0],
+                &[[0x04; 32]],
+                &[[0x05; 32]],
+                MAX_TX_DISCOUNT_ATOMIC - 1,
+            )
+            .unwrap_err(),
+            PrivacyError::InvalidDiscount {
+                provided: MAX_TX_DISCOUNT_ATOMIC - 1,
+                max_allowed: MAX_TX_DISCOUNT_ATOMIC,
+            }
+        );
+    }
+
     #[test]
     fn tampered_high_range_proof_and_zero_pseudo_commitment_are_rejected() {
         let wallet = StealthWalletKeys::from_seed(&[0xC1; 32]);
         let amount = 100u128;
-        let discount = 0u128;
+        let discount = MAX_TX_DISCOUNT_ATOMIC;
         let secret = Scalar::from(17u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let pseudo_commitment = PedersenCommitment::commit(amount, 5);
+        let pseudo_commitment = PedersenCommitment::commit(amount + discount, 5);
         let tx = build_confidential_tx(
             vec![ring_input(
                 ring.clone(),
@@ -1380,7 +1369,7 @@ mod tests {
         let amount = 80u128;
         let secret = Scalar::from(19u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let real_commitment = PedersenCommitment::commit(amount, 11);
+        let real_commitment = PedersenCommitment::commit(amount + MAX_TX_DISCOUNT_ATOMIC, 11);
 
         let tx = build_confidential_tx(
             vec![ring_input(
@@ -1395,7 +1384,7 @@ mod tests {
             &[signer_index],
             &[signer_priv],
             &[[0x92; 32]],
-            0,
+            MAX_TX_DISCOUNT_ATOMIC,
         )
         .unwrap();
 
@@ -1422,7 +1411,7 @@ mod tests {
         let amount = 40u128;
         let secret = Scalar::from(23u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let commitment = PedersenCommitment::commit(amount, 15);
+        let commitment = PedersenCommitment::commit(amount + MAX_TX_DISCOUNT_ATOMIC, 15);
 
         let tx = build_confidential_tx(
             vec![ring_input(ring, signer_index, commitment, key_image)],
@@ -1432,7 +1421,7 @@ mod tests {
             &[signer_index],
             &[signer_priv],
             &[[0x94; 32]],
-            0,
+            MAX_TX_DISCOUNT_ATOMIC,
         )
         .unwrap();
 
@@ -1449,8 +1438,8 @@ mod tests {
         let wallet = StealthWalletKeys::from_seed(&[0xE1; 32]);
         let secret = Scalar::from(29u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let signer_commitment = PedersenCommitment::commit(10, 4);
-        let other_commitment = PedersenCommitment::commit(25, 7);
+        let signer_commitment = PedersenCommitment::commit(10 + MAX_TX_DISCOUNT_ATOMIC, 4);
+        let other_commitment = PedersenCommitment::commit(25 + MAX_TX_DISCOUNT_ATOMIC, 7);
         let mut ring_commitments = vec![PedersenCommitment::zero(); ring.len()];
         ring_commitments[signer_index] = signer_commitment;
         ring_commitments[(signer_index + 1) % ring.len()] = other_commitment;
@@ -1470,7 +1459,7 @@ mod tests {
                 &[signer_index],
                 &[signer_priv],
                 &[[0xE2; 32]],
-                0,
+                MAX_TX_DISCOUNT_ATOMIC,
             )
             .unwrap_err(),
             PrivacyError::InvalidSigningData
@@ -1482,8 +1471,8 @@ mod tests {
         let wallet = StealthWalletKeys::from_seed(&[0xE3; 32]);
         let secret = Scalar::from(31u64);
         let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
-        let real_commitment = PedersenCommitment::commit(50, 20);
-        let pseudo_commitment = PedersenCommitment::commit(50, 6);
+        let real_commitment = PedersenCommitment::commit(50 + MAX_TX_DISCOUNT_ATOMIC, 20);
+        let pseudo_commitment = PedersenCommitment::commit(50 + MAX_TX_DISCOUNT_ATOMIC, 6);
         let mut ring_commitments = vec![PedersenCommitment::zero(); ring.len()];
         ring_commitments[signer_index] = real_commitment;
         let input = RingCtInput {
@@ -1501,7 +1490,7 @@ mod tests {
             &[signer_index],
             &[signer_priv],
             &[[0xE5; 32]],
-            0,
+            MAX_TX_DISCOUNT_ATOMIC,
         )
         .unwrap();
         assert!(verify_confidential_tx(&tx, &KeyImageSet::new(), 0).is_ok());
@@ -1541,5 +1530,86 @@ mod tests {
                 &commitment_left,
             );
         }
+    }
+
+    #[test]
+    fn confidential_tx_verifies_stealth_range_proofs_balance_and_lsag() {
+        let wallet = StealthWalletKeys::from_seed(&[0x42; 32]);
+        let address = wallet.public_address();
+        let amount = 123_456_789_012_345_678_901u128;
+        let discount = MAX_TX_DISCOUNT_ATOMIC;
+        let input_blinding = 0x9988_7766_5544_3322u128;
+        let signer_secret = Scalar::from(0x33u64);
+        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(signer_secret);
+        let pseudo_commitment = PedersenCommitment::commit(amount + discount, input_blinding);
+        let input = ring_input(ring, signer_index, pseudo_commitment, key_image);
+        let tx = build_confidential_tx(
+            vec![input],
+            &[input_blinding],
+            &[0],
+            &[(address, amount, [0x77; 32], 12345)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0x88; 32]],
+            discount,
+        )
+        .unwrap();
+        let spent = KeyImageSet::new();
+        verify_confidential_tx(&tx, &spent, 0).unwrap();
+        let one_time_priv = wallet.scan_output(&tx.outputs[0]).unwrap();
+        assert_eq!(
+            public_key(&scalar_from_canonical_bytes(&one_time_priv).unwrap()),
+            tx.outputs[0].one_time_pub
+        );
+        assert!(StealthWalletKeys::from_seed(&[0x43; 32])
+            .scan_output(&tx.outputs[0])
+            .is_none());
+
+        let mut changed = tx.clone();
+        changed.discount_atomic = discount.saturating_sub(1);
+        assert!(matches!(
+            verify_confidential_tx(&changed, &spent, 0),
+            Err(PrivacyError::InvalidDiscount { .. })
+        ));
+        let mut bad_signature = tx.clone();
+        bad_signature.signature.inputs[0].responses[0].spend[0] ^= 1;
+        assert!(matches!(
+            verify_confidential_tx(&bad_signature, &spent, 0),
+            Err(PrivacyError::InvalidRingSignature)
+        ));
+    }
+
+    #[test]
+    fn confidential_tx_requires_full_max_discount() {
+        let wallet = StealthWalletKeys::from_seed(&[0xF4; 32]);
+        let amount = 100u128;
+        let secret = Scalar::from(41u64);
+        let (ring, key_image, signer_index, signer_priv) = ring_and_signer(secret);
+        let pseudo_commitment = PedersenCommitment::commit(amount + MAX_TX_DISCOUNT_ATOMIC, 19);
+
+        let tx = build_confidential_tx(
+            vec![ring_input(ring, signer_index, pseudo_commitment, key_image)],
+            &[19],
+            &[0],
+            &[(wallet.public_address(), amount, [0xF5; 32], 0)],
+            &[signer_index],
+            &[signer_priv],
+            &[[0xF6; 32]],
+            MAX_TX_DISCOUNT_ATOMIC,
+        )
+        .unwrap();
+
+        assert!(verify_confidential_tx(&tx, &KeyImageSet::new(), 0).is_ok());
+
+        let mut lower_discount_tx = tx.clone();
+        lower_discount_tx.discount_atomic = MAX_TX_DISCOUNT_ATOMIC.saturating_sub(1);
+        assert!(matches!(
+            verify_confidential_tx(&lower_discount_tx, &KeyImageSet::new(), 0),
+            Err(PrivacyError::InvalidDiscount {
+                provided,
+                max_allowed,
+            }) if provided == MAX_TX_DISCOUNT_ATOMIC.saturating_sub(1)
+                && max_allowed == MAX_TX_DISCOUNT_ATOMIC
+        ));
     }
 }

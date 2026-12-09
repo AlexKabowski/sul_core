@@ -2100,7 +2100,7 @@ mod tests {
         server.accept_incoming().unwrap();
         let inbound_connection = server.connections.keys().next().unwrap().clone();
 
-        // Envia um quadro com versão incompatível.
+        // Send a frame with an incompatible version.
         let mut bad_version_frame = encode_message(&P2pMessage::Ping(1)).unwrap();
         bad_version_frame[8..12].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
         let mut stream = client
@@ -2119,7 +2119,7 @@ mod tests {
             PENALTY_VERSION_MISMATCH
         );
 
-        // Acumula penalidades até o banimento temporário.
+        // Accumulate penalties until the temporary ban threshold is reached.
         let banned = server.record_violation(&inbound_connection, MAX_PEER_PENALTY);
         assert!(banned);
         assert!(server

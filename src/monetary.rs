@@ -322,16 +322,23 @@ mod tests {
     #[test]
     fn explicit_confidential_discount_enters_all_monetary_accounts() {
         let mut state = MonetaryState::new(1_000, 125);
-        let explicit_discount = ATOMIC_UNITS_PER_SUL;
+        let explicit_discount = MAX_TX_DISCOUNT_ATOMIC;
         let summary = state
             .process_block_with_discounts(&[], explicit_discount, OCCUPANCY_SCALE / 2)
             .expect("explicit discount block should apply");
+        let expected_burn = explicit_discount.min(state.quarter_burn_budget);
+        let expected_excess = explicit_discount - expected_burn;
+        let expected_pool_payout = expected_excess / REWARD_SMOOTHING_WINDOW;
 
         assert_eq!(summary.total_tx_discounts, explicit_discount);
-        assert_eq!(summary.burned_in_block, explicit_discount);
-        assert_eq!(summary.excess_to_pool, 0);
+        assert_eq!(summary.burned_in_block, expected_burn);
+        assert_eq!(summary.excess_to_pool, expected_excess);
         assert_eq!(state.quarter_discounts, explicit_discount);
-        assert_eq!(state.quarter_burned, explicit_discount);
+        assert_eq!(state.quarter_burned, expected_burn);
+        assert_eq!(
+            state.miner_reward_pool,
+            expected_excess - expected_pool_payout
+        );
     }
 
     #[test]
@@ -453,7 +460,7 @@ mod tests {
         let mut node_a = MonetaryState::new(1_000, 125);
         let mut node_b = MonetaryState::new(1_000, 125);
 
-        // Simula 8 trimestres alternando baixa atividade (expansão) e pico de atividade (queima/contração)
+        // Simulate eight quarters alternating between low and peak activity.
         for quarter in 0..8usize {
             let high_activity = quarter % 2 == 1;
             let occ = if high_activity {
@@ -472,7 +479,7 @@ mod tests {
                 0
             };
 
-            // 64 blocos por trimestre no teste rápido para manter execução ágil
+            // Use 64 blocks per quarter to keep the test fast.
             for _ in 0..64 {
                 let amounts = vec![tx_amount, tx_amount];
                 let sum_a = node_a
@@ -484,7 +491,7 @@ mod tests {
                 assert_eq!(sum_a, sum_b);
             }
 
-            // Força virada de trimestre para exercitar atualização cíclica de emissão/queima
+            // Apply the quarterly policy to exercise emission and burn updates.
             node_a.apply_counter_cyclical_policy();
             node_b.apply_counter_cyclical_policy();
 

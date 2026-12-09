@@ -43,7 +43,7 @@ pub const BLOCKS_PER_YEAR: u64 = BLOCKS_PER_MONTH * MONTHS_PER_YEAR;
 /// Miner reward smoothing window, in blocks.
 pub const REWARD_SMOOTHING_WINDOW: u128 = 144;
 
-/// Maximum discount per transaction: 0.25 DNK.
+/// Maximum transaction discount and fixed confidential transaction fee: 0.25 DNK.
 pub const MAX_TX_DISCOUNT_ATOMIC: u128 = ATOMIC_UNITS_PER_DNK / 4;
 
 /// Discount-rate limits in basis points (1 basis point = 0.01%).

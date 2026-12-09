@@ -8,7 +8,9 @@ use crate::params::{
     MAX_TARGET_ADJUST_NUM, MIN_TARGET_ADJUST_DEN, MIN_TARGET_ADJUST_NUM, RANDOMX_SEED_EPOCH_BLOCKS,
 };
 
-/// Tamanho do digest e do alvo, em bytes (256 bits).
+pub const BLOCK_HEADER_VERSION_V1: u32 = 1;
+
+/// Digest and target size, in bytes (256 bits).
 pub type Hash256 = [u8; 32];
 
 pub const MAX_DIFFICULTY_TARGET: Hash256 = [0xFFu8; 32];
@@ -320,6 +322,7 @@ pub enum ConsensusError {
     MissingDifficultyHistory { height: u64 },
     HashAboveTarget { hash: Hash256, target: Hash256 },
     HasherError(String),
+    UnsupportedHeaderVersion { expected: u32, actual: u32 },
 }
 
 impl fmt::Display for ConsensusError {
@@ -357,6 +360,10 @@ impl fmt::Display for ConsensusError {
                 write!(f, "RandomX hash exceeds the difficulty target")
             }
             Self::HasherError(msg) => write!(f, "RandomX hasher error: {msg}"),
+            Self::UnsupportedHeaderVersion { expected, actual } => write!(
+                f,
+                "unsupported block header version: expected {expected}, got {actual}"
+            ),
         }
     }
 }
