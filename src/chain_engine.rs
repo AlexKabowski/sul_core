@@ -403,6 +403,42 @@ impl Mempool {
         }
         self.order = kept_order;
     }
+
+    pub fn contains_tx(&self, id: &Hash256) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub fn has_pending_key_image(&self, ki: &Key32) -> bool {
+        self.pending_key_images.contains(ki)
+    }
+
+    pub fn reinsert_orphan_txs<F>(
+        &mut self,
+        orphan_txs: Vec<HybridTx>,
+        recent_block_hashes: &[Hash32],
+        mut is_still_valid: F,
+    ) -> usize
+    where
+        F: FnMut(&HybridTx) -> bool,
+    {
+        let mut reinserted = 0;
+        let mut seen_in_batch = HashSet::new();
+
+        for tx in orphan_txs {
+            let id = hybrid_tx_digest(&tx);
+            if !seen_in_batch.insert(id) || self.entries.contains_key(&id) {
+                continue;
+            }
+            if !is_still_valid(&tx) {
+                continue;
+            }
+            if self.insert_tx(tx, recent_block_hashes).is_ok() {
+                reinserted += 1;
+            }
+        }
+
+        reinserted
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -834,6 +870,53 @@ impl ChainEngine {
         self.canonical_hashes = branch_hashes;
         let recent = self.recent_block_hashes();
         self.mempool.prune_stale_anchors(&recent);
+
+        let new_canon_set: HashSet<Hash256> = self.canonical_hashes.iter().copied().collect();
+        let mut new_canon_tx_ids = HashSet::new();
+        for h in &self.canonical_hashes {
+            if let Some(node) = self.nodes.get(h) {
+                for tx in &node.block.txs {
+                    new_canon_tx_ids.insert(hybrid_tx_digest(tx));
+                }
+            }
+        }
+
+        let mut orphan_txs = Vec::new();
+        for old_hash in &canon_backup {
+            if new_canon_set.contains(old_hash) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(old_hash) {
+                for tx in &node.block.txs {
+                    let tx_id = hybrid_tx_digest(tx);
+                    if !new_canon_tx_ids.contains(&tx_id) {
+                        orphan_txs.push(tx.clone());
+                    }
+                }
+            }
+        }
+
+        let state_ref = &self.state;
+        self.mempool
+            .reinsert_orphan_txs(orphan_txs, &recent, |tx| match tx {
+                HybridTx::Transparent { tx, challenge, .. } => {
+                    let Some(bal) = state_ref.ledger.balances.get(&tx.from) else {
+                        return false;
+                    };
+                    let discount = crate::monetary::MonetaryState::calculate_tx_discount(
+                        tx.amount_atomic,
+                        challenge.occupancy_ppm,
+                    );
+                    match tx.amount_atomic.checked_add(discount) {
+                        Some(total) => *bal >= total,
+                        None => false,
+                    }
+                }
+                HybridTx::Confidential { tx, .. } => tx
+                    .inputs
+                    .iter()
+                    .all(|inp| !state_ref.spent_key_images.contains(&inp.key_image)),
+            });
 
         last_report.ok_or_else(|| ChainEngineError::ReorgFailed("empty branch".into()))
     }
@@ -1676,7 +1759,7 @@ mod tests {
         let work_before = engine.current_tip_work();
         let state_before = engine.state.clone();
 
-        // Ramo concorrente tenta transferir mais SUL do que a conta 1 possui.
+        // The competing branch contains a transfer that exceeds the sender's balance.
         let overdraw_tx = make_tx(1, 2, 500, gen_hash, occ);
         let fork_merkle =
             compute_block_merkle_root(std::slice::from_ref(&overdraw_tx), "miner_f1", occ);
@@ -1689,6 +1772,7 @@ mod tests {
             1_700_000_121,
             target,
         );
+
         assert!(matches!(
             engine.submit_block(
                 Block {
@@ -1841,5 +1925,131 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn reorg_reinserts_valid_orphan_txs_and_drops_invalid_ones() {
+        let seed = [0x77u8; 32];
+        let hasher = MockRandomXHasher;
+        let occ = OCCUPANCY_SCALE / 2;
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+
+        let sender = test_account(1);
+        let valid_receiver = test_account(2);
+
+        // Create the genesis block at height zero.
+        let (gen_hdr, gen_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            0,
+            [0; 32],
+            compute_block_merkle_root(&[], &sender, occ),
+            1_700_000_000,
+            [0xFF; 32],
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: gen_hdr,
+                    reward_recipient: sender.clone(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                sender.clone(),
+                occ,
+            )
+            .unwrap();
+
+        let initial_sender_balance = engine.state.ledger.balance_of(&sender);
+        // The canonical block includes transactions of different amounts from the genesis miner.
+        let valid_orphan_tx = make_tx(1, 2, 10, gen_hash, occ);
+        let overdraw_orphan_tx = make_tx(1, 2, 900, gen_hash, occ);
+        let canon_1_txs = vec![valid_orphan_tx.clone(), overdraw_orphan_tx];
+        let canon_1_mr = compute_block_merkle_root(&canon_1_txs, &valid_receiver, occ);
+        let (canon_1_hdr, canon_1_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            1,
+            gen_hash,
+            canon_1_mr,
+            1_700_000_120,
+            [0xFF; 32],
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: canon_1_hdr,
+                    reward_recipient: valid_receiver.clone(),
+                    txs: canon_1_txs,
+                },
+                &hasher,
+                valid_receiver.clone(),
+                occ,
+            )
+            .unwrap();
+        assert_eq!(engine.tip_hash(), Some(canon_1_hash));
+        assert_eq!(engine.mempool.len(), 0);
+
+        // Spend down the genesis miner's balance so only the smaller orphan remains affordable.
+        let drain_amount_sul = initial_sender_balance / ATOMIC_UNITS_PER_SUL - 100;
+        let drain_tx = make_tx(1, 2, drain_amount_sul, gen_hash, occ);
+        let fork_1_txs = vec![drain_tx];
+
+        // The competing branch must add a second block to exceed canonical chainwork.
+        let fork_target = [0xFFu8; 32];
+
+        let (fork_1_hdr, fork_1_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            1,
+            gen_hash,
+            compute_block_merkle_root(&fork_1_txs, &valid_receiver, occ),
+            1_700_000_121,
+            fork_target,
+        );
+        assert!(matches!(
+            engine.submit_block(
+                Block {
+                    header: fork_1_hdr,
+                    reward_recipient: valid_receiver.clone(),
+                    txs: fork_1_txs,
+                },
+                &hasher,
+                valid_receiver,
+                occ,
+            ),
+            Err(ChainEngineError::ReorgFailed(_))
+        ));
+
+        let (fork_2_hdr, fork_2_hash) = mine_valid_header(
+            &hasher,
+            &seed,
+            2,
+            fork_1_hash,
+            compute_block_merkle_root(&[], "miner_f2", occ),
+            1_700_000_241,
+            fork_target,
+        );
+        engine
+            .submit_block(
+                Block {
+                    header: fork_2_hdr,
+                    reward_recipient: "miner_f2".into(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                "miner_f2",
+                occ,
+            )
+            .unwrap();
+
+        assert_eq!(engine.tip_hash(), Some(fork_2_hash));
+        let sender_balance = engine.state.ledger.balance_of(&sender);
+        assert!(sender_balance >= 10 * ATOMIC_UNITS_PER_SUL);
+        assert!(sender_balance < 900 * ATOMIC_UNITS_PER_SUL);
+        // Only the valid orphan transaction should return to the mempool.
+        assert_eq!(engine.mempool.len(), 1);
+        let expected_valid_id = hybrid_tx_digest(&valid_orphan_tx);
+        assert!(engine.mempool.contains_tx(&expected_valid_id));
     }
 }

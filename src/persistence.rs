@@ -4,8 +4,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::chain_engine::{Block, ChainEngine};
-use crate::pow_randomx::Hash256;
+use crate::chain_engine::{Block, ChainEngine, StoredBlockInfo};
+use crate::chain_state::HybridChainState;
+use crate::monetary::OCCUPANCY_SCALE;
+use crate::params::ANTI_SPAM_ANCHOR_WINDOW_BLOCKS;
+use crate::pow_randomx::{BlockHeader, Hash256, RandomXHasher};
 
 const SNAPSHOT_FILE: &str = "state_snapshot.bin";
 const BLOCKS_DIRECTORY: &str = "blocks";
@@ -25,6 +28,7 @@ pub enum PersistenceError {
     InvalidFile,
     BlockHashMismatch { expected: Hash256, actual: Hash256 },
     CorruptedChecksum { expected: Hash256, actual: Hash256 },
+    SemanticValidation(String),
     MissingFile(PathBuf),
 }
 
@@ -55,6 +59,9 @@ impl fmt::Display for PersistenceError {
                 hex_hash(expected),
                 hex_hash(actual)
             ),
+            Self::SemanticValidation(reason) => {
+                write!(formatter, "snapshot semantic validation failed: {reason}")
+            }
             Self::MissingFile(path) => write!(formatter, "missing file: {}", path.display()),
         }
     }
@@ -119,6 +126,23 @@ impl DiskStore {
     }
 
     pub fn load_engine_snapshot(&self) -> Result<ChainEngine, PersistenceError> {
+        let engine = self.deserialize_snapshot_raw()?;
+        validate_canonical_structure(&engine)?;
+        validate_state_invariants(&engine)?;
+        Ok(engine)
+    }
+
+    pub fn load_and_verify_engine_snapshot<H: RandomXHasher>(
+        &self,
+        hasher: &H,
+    ) -> Result<ChainEngine, PersistenceError> {
+        let engine = self.deserialize_snapshot_raw()?;
+        let canonical_blocks = validate_canonical_structure(&engine)?;
+        replay_canonical_blocks(&engine, &canonical_blocks, hasher)?;
+        Ok(engine)
+    }
+
+    fn deserialize_snapshot_raw(&self) -> Result<ChainEngine, PersistenceError> {
         let path = self.root.join(SNAPSHOT_FILE);
         let (version, payload) = self.read_framed_any_version(&path)?;
         if version == SNAPSHOT_SCHEMA_VERSION {
@@ -230,6 +254,156 @@ impl DiskStore {
     }
 }
 
+fn validate_canonical_structure(
+    engine: &ChainEngine,
+) -> Result<Vec<StoredBlockInfo>, PersistenceError> {
+    let hashes = engine.canonical_hashes();
+    match (engine.tip_hash(), hashes.last().copied()) {
+        (None, None) => {}
+        (Some(tip), Some(last)) if tip == last => {}
+        _ => {
+            return Err(PersistenceError::SemanticValidation(
+                "tip_hash does not match canonical_hashes tip".into(),
+            ));
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(hashes.len());
+    let mut expected_prev: Option<Hash256> = None;
+
+    for (index, hash) in hashes.iter().enumerate() {
+        let info = engine.stored_block_info(hash).ok_or_else(|| {
+            PersistenceError::SemanticValidation(format!(
+                "canonical block {} missing from node store",
+                hex_hash(hash)
+            ))
+        })?;
+
+        let actual_digest = info.block.header.structural_digest();
+        if actual_digest != info.hash || info.hash != *hash {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "block digest mismatch at canonical index {index}"
+            )));
+        }
+
+        if info.block.header.height != index as u64 {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "unexpected height {} at canonical index {index}",
+                info.block.header.height
+            )));
+        }
+
+        if info.parent_hash != expected_prev {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "broken parent link at canonical height {}",
+                info.block.header.height
+            )));
+        }
+
+        if info.occupancy_ppm > OCCUPANCY_SCALE {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "invalid occupancy_ppm {} at height {}",
+                info.occupancy_ppm, info.block.header.height
+            )));
+        }
+
+        info.block
+            .verify_merkle_root(info.occupancy_ppm)
+            .map_err(|err| {
+                PersistenceError::SemanticValidation(format!(
+                    "merkle root verification failed at height {}: {err}",
+                    info.block.header.height
+                ))
+            })?;
+
+        expected_prev = Some(*hash);
+        blocks.push(info);
+    }
+
+    Ok(blocks)
+}
+
+fn validate_state_invariants(engine: &ChainEngine) -> Result<(), PersistenceError> {
+    if engine.state.monetary.quarter_start_supply
+        != engine
+            .initial_supply_sul
+            .saturating_mul(crate::params::ATOMIC_UNITS_PER_SUL)
+    {
+        return Err(PersistenceError::SemanticValidation(
+            "quarter_start_supply diverges from initial_supply_sul".into(),
+        ));
+    }
+
+    if engine.state.monetary.annual_emission_bps != engine.initial_emission_bps {
+        return Err(PersistenceError::SemanticValidation(
+            "annual_emission_bps diverges from initial_emission_bps".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn replay_canonical_blocks<H: RandomXHasher>(
+    engine: &ChainEngine,
+    canonical_blocks: &[StoredBlockInfo],
+    hasher: &H,
+) -> Result<(), PersistenceError> {
+    validate_state_invariants(engine)?;
+
+    let mut replayed =
+        HybridChainState::new(engine.initial_supply_sul, engine.initial_emission_bps);
+    let mut prev_header: Option<BlockHeader> = None;
+    let mut recent_hashes: Vec<Hash256> = Vec::new();
+    let window = ANTI_SPAM_ANCHOR_WINDOW_BLOCKS as usize;
+
+    for info in canonical_blocks {
+        info.block
+            .header
+            .verify_pow(hasher, &engine.genesis_seed)
+            .map_err(|err| {
+                PersistenceError::SemanticValidation(format!(
+                    "PoW replay failed at height {}: {err}",
+                    info.block.header.height
+                ))
+            })?;
+
+        replayed
+            .apply_hybrid_block(
+                prev_header.as_ref(),
+                &info.block.header,
+                hasher,
+                &engine.genesis_seed,
+                &info.block.txs,
+                &recent_hashes,
+                info.block.reward_recipient.clone(),
+                info.occupancy_ppm,
+            )
+            .map_err(|err| {
+                PersistenceError::SemanticValidation(format!(
+                    "state replay failed at height {}: {err}",
+                    info.block.header.height
+                ))
+            })?;
+
+        prev_header = Some(info.block.header.clone());
+        recent_hashes.push(info.hash);
+        if recent_hashes.len() > window {
+            recent_hashes.remove(0);
+        }
+    }
+
+    if replayed.ledger.balances != engine.state.ledger.balances
+        || replayed.monetary != engine.state.monetary
+        || replayed.spent_key_images != engine.state.spent_key_images
+    {
+        return Err(PersistenceError::SemanticValidation(
+            "replayed state does not match snapshot state".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn cleanup_stale_temp_files(dir: &Path) -> Result<(), PersistenceError> {
     let entries = fs::read_dir(dir).map_err(PersistenceError::Io)?;
     for entry in entries {
@@ -257,7 +431,7 @@ fn hex_hash(hash: &Hash256) -> String {
 mod tests {
     use super::*;
     use crate::chain_engine::{compute_block_merkle_root, Block, ChainEngine};
-    use crate::pow_randomx::BlockHeader;
+    use crate::pow_randomx::{BlockHeader, MockRandomXHasher};
 
     fn temp_dir(name: &str) -> PathBuf {
         let path =
@@ -341,6 +515,46 @@ mod tests {
 
         store.write_block(&hash, &block).unwrap();
         assert_eq!(store.read_block(&hash).unwrap(), block);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_replay_rejects_tampered_ledger_state_despite_valid_checksum() {
+        let dir = temp_dir("replay_tampered_state");
+        let store = DiskStore::new(&dir).unwrap();
+        let seed = [0xAA; 32];
+        let hasher = MockRandomXHasher;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+
+        let mut header = BlockHeader {
+            version: 1,
+            height: 0,
+            prev_block_hash: [0; 32],
+            merkle_root: compute_block_merkle_root(&[], "miner", 250_000),
+            timestamp: 1_700_000_000,
+            difficulty_target: [0xFF; 32],
+            nonce: 0,
+        };
+        while header.verify_pow(&hasher, &seed).is_err() {
+            header.nonce = header.nonce.wrapping_add(1);
+        }
+
+        let block = Block {
+            header,
+            reward_recipient: "miner".into(),
+            txs: Vec::new(),
+        };
+        engine
+            .submit_block(block, &hasher, "miner", 250_000)
+            .unwrap();
+
+        // Tamper with the in-memory balance, then save a snapshot with a valid BLAKE3 checksum.
+        engine.state.ledger.set_balance("miner", 999_999_999);
+        store.save_engine_snapshot(&engine).unwrap();
+
+        let err = store.load_and_verify_engine_snapshot(&hasher).unwrap_err();
+        assert!(matches!(err, PersistenceError::SemanticValidation(_)));
 
         fs::remove_dir_all(dir).unwrap();
     }
