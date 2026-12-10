@@ -2,9 +2,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bincode::Options;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
+    StreamOwned,
+};
 
 use crate::antispam::Hash32;
 #[cfg(test)]
@@ -31,16 +40,53 @@ pub const PENALTY_INVALID_FRAME: u32 = 100;
 pub const PENALTY_VERSION_MISMATCH: u32 = 50;
 pub const PENALTY_PROTOCOL_VIOLATION: u32 = 20;
 pub const PENALTY_INVALID_DATA: u32 = 35;
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub const MAX_BATCH_BLOCKS: usize = MAX_SYNC_BLOCKS_PER_MESSAGE;
 pub const MAX_PEERS: usize = 64;
 pub const MAX_PENDING_BLOCKS: usize = 128;
 pub const MAX_SEEN_TX_DIGESTS: usize = 8_192;
 pub const MAX_ENCODED_MESSAGE_BYTES: u64 = 2 * 1024 * 1024;
-const MESSAGE_MAGIC: &[u8; 8] = b"SULP2P03";
+pub const MAX_PEER_MSGS_PER_WINDOW: usize = 64;
+pub const RATE_LIMIT_WINDOW_MS: u64 = 1_000;
+pub const MAX_GLOBAL_MSGS_PER_TICK: usize = 256;
+pub const MAX_OUTBOUND_QUEUE_PER_PEER: usize = 128;
+pub const PENALTY_RATE_LIMIT: u32 = 20;
+const MESSAGE_MAGIC: &[u8; 8] = b"SULP2P04";
 const FRAME_HEADER_SIZE: usize = 8 + 4 + 8;
 const CHECKSUM_SIZE: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRateLimiter {
+    pub max_per_window: usize,
+    pub window: Duration,
+    pub window_start: Instant,
+    pub count: usize,
+}
+
+impl PeerRateLimiter {
+    pub fn new(max_per_window: usize, window: Duration, now: Instant) -> Self {
+        Self {
+            max_per_window: max_per_window.max(1),
+            window: window.max(Duration::from_millis(1)),
+            window_start: now,
+            count: 0,
+        }
+    }
+
+    /// Returns `true` if the message is allowed within the current window, or `false` if rate-limited.
+    pub fn allow_at(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= self.window {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= self.max_per_window {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerReputation {
@@ -173,14 +219,89 @@ pub fn read_framed_message<R: Read>(reader: &mut R) -> Result<P2pMessage, P2pErr
     decode_message(&full_frame)
 }
 
+pub enum TlsSession {
+    Client(StreamOwned<rustls::ClientConnection, TcpStream>),
+    Server(StreamOwned<rustls::ServerConnection, TcpStream>),
+}
+
+impl TlsSession {
+    pub fn peer_certificate_fingerprint(&self) -> Option<Hash32> {
+        let certs = match self {
+            Self::Client(stream) => stream.conn.peer_certificates(),
+            Self::Server(stream) => stream.conn.peer_certificates(),
+        }?;
+        certs
+            .first()
+            .map(|cert| certificate_fingerprint(cert.as_ref()))
+    }
+}
+
+impl Read for TlsSession {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Client(stream) => stream.read(buf),
+            Self::Server(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for TlsSession {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Client(stream) => stream.write(buf),
+            Self::Server(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Client(stream) => stream.flush(),
+            Self::Server(stream) => stream.flush(),
+        }
+    }
+}
+
+fn complete_tls_handshake(session: &mut TlsSession) -> std::io::Result<()> {
+    loop {
+        let is_handshaking = match session {
+            TlsSession::Client(stream) => {
+                if stream.conn.is_handshaking() {
+                    stream.conn.complete_io(&mut stream.sock)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            TlsSession::Server(stream) => {
+                if stream.conn.is_handshaking() {
+                    stream.conn.complete_io(&mut stream.sock)?;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !is_handshaking {
+            return Ok(());
+        }
+    }
+}
+
 /// TCP transport adapter with configurable read/write timeouts and peer ban tracking.
 pub struct TcpPeerTransport {
     listener: Option<TcpListener>,
-    connections: HashMap<PeerId, TcpStream>,
+    connections: HashMap<PeerId, TlsSession>,
     addresses: HashMap<PeerId, SocketAddr>,
     reputations: HashMap<PeerId, PeerReputation>,
+    outbound_queues: HashMap<PeerId, VecDeque<P2pMessage>>,
+    rate_limiters: HashMap<PeerId, PeerRateLimiter>,
+    rate_limited_drops: usize,
+    backpressure_drops: usize,
     timeout: Duration,
     ban_duration: Duration,
+    authenticated_peers: HashSet<PeerId>,
+    tls_identity: NodeTlsIdentity,
+    peer_fingerprints: HashMap<PeerId, Hash32>,
 }
 
 impl TcpPeerTransport {
@@ -190,14 +311,26 @@ impl TcpPeerTransport {
         listener.set_nonblocking(true).map_err(|err| {
             P2pError::Transport(format!("failed to set nonblocking listener: {err}"))
         })?;
+        let tls_identity = NodeTlsIdentity::generate("sul-node")?;
         Ok(Self {
             listener: Some(listener),
             connections: HashMap::new(),
             addresses: HashMap::new(),
             reputations: HashMap::new(),
+            outbound_queues: HashMap::new(),
+            rate_limiters: HashMap::new(),
+            rate_limited_drops: 0,
+            backpressure_drops: 0,
             timeout: Duration::from_millis(timeout_ms.max(1)),
             ban_duration: Duration::from_secs(300),
+            authenticated_peers: HashSet::new(),
+            tls_identity,
+            peer_fingerprints: HashMap::new(),
         })
+    }
+
+    pub fn tls_fingerprint(&self) -> Hash32 {
+        self.tls_identity.fingerprint
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, P2pError> {
@@ -217,6 +350,9 @@ impl TcpPeerTransport {
     }
 
     fn configure_stream(stream: &TcpStream, timeout: Duration) -> Result<(), P2pError> {
+        stream.set_nonblocking(false).map_err(|err| {
+            P2pError::Transport(format!("failed to set blocking TCP stream: {err}"))
+        })?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|err| P2pError::Transport(format!("failed to set read timeout: {err}")))?;
@@ -231,6 +367,15 @@ impl TcpPeerTransport {
         peer_id: impl Into<PeerId>,
         addr: SocketAddr,
     ) -> Result<(), P2pError> {
+        self.connect_peer_with_fingerprint(peer_id, addr, None)
+    }
+
+    pub fn connect_peer_with_fingerprint(
+        &mut self,
+        peer_id: impl Into<PeerId>,
+        addr: SocketAddr,
+        expected_fingerprint: Option<Hash32>,
+    ) -> Result<(), P2pError> {
         let id = peer_id.into();
         let now = Instant::now();
         if self
@@ -243,28 +388,61 @@ impl TcpPeerTransport {
             )));
         }
         self.addresses.insert(id.clone(), addr);
+        if let Some(expected) = expected_fingerprint {
+            self.peer_fingerprints.insert(id.clone(), expected);
+        }
         let stream = TcpStream::connect_timeout(&addr, self.timeout)
             .map_err(|err| P2pError::Transport(format!("failed to connect to {addr}: {err}")))?;
         Self::configure_stream(&stream, self.timeout)?;
-        self.connections.insert(id, stream);
+        let server_name = ServerName::try_from("localhost")
+            .map_err(|err| P2pError::Transport(format!("invalid TLS server name: {err}")))?;
+        let connection = rustls::ClientConnection::new(
+            self.tls_identity.client_config(expected_fingerprint)?,
+            server_name,
+        )
+        .map_err(|err| P2pError::Transport(format!("failed to create TLS client: {err}")))?;
+        let mut session = TlsSession::Client(StreamOwned::new(connection, stream));
+        complete_tls_handshake(&mut session)
+            .map_err(|err| P2pError::Transport(format!("TLS client handshake failed: {err}")))?;
+        let fingerprint = session
+            .peer_certificate_fingerprint()
+            .ok_or(P2pError::PeerIdentityMismatch)?;
+        self.peer_fingerprints.insert(id.clone(), fingerprint);
+        self.connections.insert(id, session);
         Ok(())
     }
 
     pub fn accept_incoming(&mut self) -> Result<usize, P2pError> {
-        let Some(listener) = &self.listener else {
+        let Some(listener) = self.listener.as_ref() else {
             return Ok(0);
         };
+        let server_config = self.tls_identity.server_config()?;
         let mut accepted = 0;
         loop {
             match listener.accept() {
                 Ok((stream, addr)) => {
                     if self.connections.len() >= MAX_PEERS {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
                     Self::configure_stream(&stream, self.timeout)?;
+                    let connection =
+                        rustls::ServerConnection::new(server_config.clone()).map_err(|err| {
+                            P2pError::Transport(format!("failed to create TLS server: {err}"))
+                        })?;
+                    let mut session = TlsSession::Server(StreamOwned::new(connection, stream));
+                    if let Err(error) = complete_tls_handshake(&mut session) {
+                        eprintln!("TLS handshake failed for {addr}: {error}");
+                        continue;
+                    }
+                    let Some(fingerprint) = session.peer_certificate_fingerprint() else {
+                        eprintln!("TLS peer {addr} did not present a certificate");
+                        continue;
+                    };
                     let peer_id = addr.to_string();
                     self.addresses.insert(peer_id.clone(), addr);
-                    self.connections.insert(peer_id, stream);
+                    self.peer_fingerprints.insert(peer_id.clone(), fingerprint);
+                    self.connections.insert(peer_id, session);
                     accepted += 1;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -282,6 +460,7 @@ impl TcpPeerTransport {
         let banned = rep.penalize(points, self.ban_duration, now);
         if banned {
             self.connections.remove(peer_id);
+            self.authenticated_peers.remove(peer_id);
         }
         banned
     }
@@ -299,11 +478,8 @@ impl TcpPeerTransport {
             .addresses
             .get(peer_id)
             .ok_or_else(|| P2pError::Transport(format!("no known address for peer {peer_id}")))?;
-        let stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .map_err(|err| P2pError::Transport(format!("reconnect to {addr} failed: {err}")))?;
-        Self::configure_stream(&stream, self.timeout)?;
-        self.connections.insert(peer_id.to_string(), stream);
-        Ok(())
+        let expected_fingerprint = self.peer_fingerprints.get(peer_id).copied();
+        self.connect_peer_with_fingerprint(peer_id.to_string(), addr, expected_fingerprint)
     }
 
     pub fn receive_framed(&mut self, peer_id: &str) -> Result<Option<P2pMessage>, P2pError> {
@@ -315,49 +491,83 @@ impl TcpPeerTransport {
         {
             return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
         }
-        let Some(mut stream) = self
-            .connections
-            .get(peer_id)
-            .and_then(|s| s.try_clone().ok())
-        else {
-            return Ok(None);
+        let (peer_fingerprint, result) = {
+            let Some(session) = self.connections.get_mut(peer_id) else {
+                return Ok(None);
+            };
+            (
+                session.peer_certificate_fingerprint(),
+                read_framed_message(session),
+            )
         };
-        match read_framed_message(&mut stream) {
-            Ok(msg) => {
-                if let P2pMessage::Hello {
-                    peer_id: identity, ..
-                } = &msg
-                {
-                    if !identity.is_empty() && identity != peer_id {
-                        if self.connections.contains_key(identity) {
-                            self.record_violation(peer_id, PENALTY_PROTOCOL_VIOLATION);
-                            return Err(P2pError::PeerIdentityMismatch);
-                        }
-                        if let Some(connection) = self.connections.remove(peer_id) {
-                            self.connections.insert(identity.clone(), connection);
-                        }
-                        if let Some(address) = self.addresses.remove(peer_id) {
-                            self.addresses.insert(identity.clone(), address);
-                        }
-                    }
-                }
-                Ok(Some(msg))
-            }
-            Err(P2pError::Transport(msg)) if msg.contains("timed out") => Ok(None),
+        let msg = match result {
+            Ok(msg) => msg,
+            Err(P2pError::Transport(msg)) if msg.contains("timed out") => return Ok(None),
             Err(err @ P2pError::ProtocolVersionMismatch(_)) => {
                 self.record_violation(peer_id, PENALTY_VERSION_MISMATCH);
-                Err(err)
+                return Err(err);
             }
             Err(err @ P2pError::InvalidMessage(_))
             | Err(err @ P2pError::MessageTooLarge { .. }) => {
                 self.record_violation(peer_id, PENALTY_INVALID_FRAME);
-                Err(err)
+                return Err(err);
             }
             Err(err) => {
                 self.connections.remove(peer_id);
-                Err(err)
+                self.authenticated_peers.remove(peer_id);
+                return Err(err);
             }
+        };
+
+        let is_already_authenticated = self.authenticated_peers.contains(peer_id);
+
+        match &msg {
+            P2pMessage::Hello {
+                peer_id: identity,
+                tls_fingerprint,
+                ..
+            } => {
+                if identity.trim().is_empty()
+                    || peer_fingerprint != Some(*tls_fingerprint)
+                    || self.peer_fingerprints.get(peer_id) != Some(tls_fingerprint)
+                {
+                    self.record_violation(peer_id, PENALTY_PROTOCOL_VIOLATION);
+                    self.connections.remove(peer_id);
+                    self.authenticated_peers.remove(peer_id);
+                    return Err(P2pError::PeerIdentityMismatch);
+                }
+                if identity != peer_id {
+                    if self.connections.contains_key(identity)
+                        || self.authenticated_peers.contains(identity)
+                        || self.peer_fingerprints.contains_key(identity)
+                    {
+                        self.record_violation(peer_id, PENALTY_PROTOCOL_VIOLATION);
+                        self.connections.remove(peer_id);
+                        self.authenticated_peers.remove(peer_id);
+                        return Err(P2pError::PeerIdentityMismatch);
+                    }
+                    if let Some(connection) = self.connections.remove(peer_id) {
+                        self.connections.insert(identity.clone(), connection);
+                    }
+                    if let Some(address) = self.addresses.remove(peer_id) {
+                        self.addresses.insert(identity.clone(), address);
+                    }
+                    if let Some(fingerprint) = self.peer_fingerprints.remove(peer_id) {
+                        self.peer_fingerprints.insert(identity.clone(), fingerprint);
+                    }
+                    self.authenticated_peers.remove(peer_id);
+                }
+                self.authenticated_peers.insert(identity.clone());
+            }
+            _ if !is_already_authenticated => {
+                self.record_violation(peer_id, PENALTY_PROTOCOL_VIOLATION);
+                self.connections.remove(peer_id);
+                return Err(P2pError::PeerIdentityMismatch);
+            }
+            _ => {}
         }
+
+        Ok(Some(msg))
     }
 
     pub fn send_framed(&mut self, peer_id: &str, message: &P2pMessage) -> Result<(), P2pError> {
@@ -369,16 +579,90 @@ impl TcpPeerTransport {
         {
             return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
         }
-        let mut stream = self
-            .connections
-            .get(peer_id)
-            .and_then(|s| s.try_clone().ok())
-            .ok_or_else(|| P2pError::Transport(format!("no active TCP stream for {peer_id}")))?;
-        if let Err(err) = write_framed_message(&mut stream, message) {
+        let result = {
+            let session = self.connections.get_mut(peer_id).ok_or_else(|| {
+                P2pError::Transport(format!("no active TCP stream for {peer_id}"))
+            })?;
+            write_framed_message(session, message)
+        };
+        if let Err(err) = result {
             self.connections.remove(peer_id);
+            self.authenticated_peers.remove(peer_id);
             return Err(err);
         }
         Ok(())
+    }
+    pub fn check_and_record_rate_limit(&mut self, peer_id: &str) -> bool {
+        let now = Instant::now();
+        let limiter = self
+            .rate_limiters
+            .entry(peer_id.to_string())
+            .or_insert_with(|| {
+                PeerRateLimiter::new(
+                    MAX_PEER_MSGS_PER_WINDOW,
+                    Duration::from_millis(RATE_LIMIT_WINDOW_MS),
+                    now,
+                )
+            });
+        if limiter.allow_at(now) {
+            true
+        } else {
+            self.rate_limited_drops = self.rate_limited_drops.saturating_add(1);
+            false
+        }
+    }
+
+    /// Enqueues an outbound message respecting per-peer backpressure capacity.
+    /// Returns `Ok(true)` if queued, `Ok(false)` if dropped due to backpressure.
+    pub fn enqueue_outbound(
+        &mut self,
+        peer_id: &str,
+        message: P2pMessage,
+    ) -> Result<bool, P2pError> {
+        let now = Instant::now();
+        if self
+            .reputations
+            .get(peer_id)
+            .map_or(false, |rep| rep.is_banned(now))
+        {
+            return Err(P2pError::Transport(format!("peer is banned: {peer_id}")));
+        }
+        if !self.connections.contains_key(peer_id) {
+            return Err(P2pError::Transport(format!(
+                "no active TCP stream for {peer_id}"
+            )));
+        }
+        let queue = self.outbound_queues.entry(peer_id.to_string()).or_default();
+        if queue.len() >= MAX_OUTBOUND_QUEUE_PER_PEER {
+            self.backpressure_drops = self.backpressure_drops.saturating_add(1);
+            return Ok(false);
+        }
+        queue.push_back(message);
+        Ok(true)
+    }
+
+    /// Flushes queued outbound messages for a peer, isolating timeouts/errors to that peer.
+    pub fn flush_outbound(&mut self, peer_id: &str) -> Result<usize, P2pError> {
+        let mut flushed = 0;
+        while let Some(msg) = self
+            .outbound_queues
+            .get_mut(peer_id)
+            .and_then(VecDeque::pop_front)
+        {
+            if let Err(err) = self.send_framed(peer_id, &msg) {
+                let is_transient_write = err.to_string().contains("timed out")
+                    || err.to_string().contains("would block");
+                if is_transient_write {
+                    if let Some(queue) = self.outbound_queues.get_mut(peer_id) {
+                        queue.push_front(msg);
+                    }
+                    break;
+                }
+                return Err(err);
+            }
+            flushed += 1;
+        }
+        Ok(flushed)
     }
 }
 
@@ -405,6 +689,8 @@ pub enum P2pMessage {
         network_id: Hash256,
         genesis_hash: Hash256,
         peer_id: PeerId,
+        tls_fingerprint: Hash32,
+        auth_proof: Hash32,
     },
     Status {
         tip_height: u64,
@@ -552,6 +838,8 @@ pub struct P2pNode {
     pub peer_id: PeerId,
     pub network_id: Hash256,
     pub genesis_hash: Hash256,
+    pub tls_fingerprint: Hash32,
+    peer_auth_key: [u8; 32],
     pub peers: PeerManager,
     pub sync: SyncEngine,
     seen_tx_digests: HashSet<Hash256>,
@@ -566,6 +854,8 @@ impl P2pNode {
             peer_id: peer_id.into(),
             network_id,
             genesis_hash,
+            tls_fingerprint: network_id,
+            peer_auth_key: network_id,
             peers: PeerManager::default(),
             sync: SyncEngine::default(),
             seen_tx_digests: HashSet::new(),
@@ -599,11 +889,29 @@ impl P2pNode {
         self
     }
 
+    pub fn with_tls_fingerprint(mut self, tls_fingerprint: Hash32) -> Self {
+        self.tls_fingerprint = tls_fingerprint;
+        self
+    }
+
+    pub fn with_peer_auth_key(mut self, peer_auth_key: [u8; 32]) -> Self {
+        self.peer_auth_key = peer_auth_key;
+        self
+    }
+
     pub fn hello(&self) -> P2pMessage {
         P2pMessage::Hello {
             network_id: self.network_id,
             genesis_hash: self.genesis_hash,
             peer_id: self.peer_id.clone(),
+            tls_fingerprint: self.tls_fingerprint,
+            auth_proof: compute_hello_proof(
+                &self.peer_auth_key,
+                &self.network_id,
+                &self.genesis_hash,
+                &self.peer_id,
+                &self.tls_fingerprint,
+            ),
         }
     }
 
@@ -647,6 +955,8 @@ impl P2pNode {
                 network_id,
                 genesis_hash,
                 peer_id,
+                tls_fingerprint,
+                auth_proof,
             } => {
                 if network_id != self.network_id {
                     return Err(P2pError::NetworkMismatch);
@@ -655,6 +965,16 @@ impl P2pNode {
                     return Err(P2pError::GenesisMismatch);
                 }
                 if peer_id != from || peer_id.is_empty() || peer_id == self.peer_id {
+                    return Err(P2pError::PeerIdentityMismatch);
+                }
+                if !verify_hello_proof(
+                    &self.peer_auth_key,
+                    &network_id,
+                    &genesis_hash,
+                    &peer_id,
+                    &tls_fingerprint,
+                    &auth_proof,
+                ) {
                     return Err(P2pError::PeerIdentityMismatch);
                 }
                 self.peers.insert(PeerInfo {
@@ -1362,6 +1682,242 @@ fn persistence_error(error: PersistenceError) -> P2pError {
     P2pError::Persistence(error.to_string())
 }
 
+/// Computes the BLAKE3 fingerprint of a DER-encoded X.509 node certificate.
+pub fn certificate_fingerprint(cert_der: &[u8]) -> Hash32 {
+    *blake3::hash(cert_der).as_bytes()
+}
+
+/// Computes a keyed handshake proof binding `peer_id`, `network_id`, `genesis_hash`,
+/// and the node's TLS certificate `fingerprint`.
+///
+/// A pre-shared fingerprint pins the TLS channel, and this proof binds the identity to it.
+/// The default auth key is only for compatibility; production peers should configure a secret
+/// with `with_peer_auth_key`. Open discovery without prior fingerprints needs persistent TOFU
+/// pinning, key-rotation records, and revocation/quarantine.
+pub fn compute_hello_proof(
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+) -> Hash32 {
+    let mut hasher = blake3::Hasher::new_keyed(secret_key);
+    hasher.update(b"SUL_P2P_TLS_HELLO_AUTH_V1");
+    hasher.update(network_id);
+    hasher.update(genesis_hash);
+    hasher.update(tls_fingerprint);
+    hasher.update(&(peer_id.len() as u64).to_le_bytes());
+    hasher.update(peer_id.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn verify_hello_proof(
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+    proof: &Hash32,
+) -> bool {
+    compute_hello_proof(
+        secret_key,
+        network_id,
+        genesis_hash,
+        peer_id,
+        tls_fingerprint,
+    ) == *proof
+}
+
+#[derive(Debug)]
+struct FingerprintVerifier {
+    expected_fingerprint: Option<Hash32>,
+}
+
+impl FingerprintVerifier {
+    fn check_cert(&self, cert: &CertificateDer<'_>) -> Result<(), TlsError> {
+        if cert.is_empty() {
+            return Err(TlsError::General("empty peer certificate".into()));
+        }
+        if let Some(expected) = self.expected_fingerprint {
+            let actual = certificate_fingerprint(cert.as_ref());
+            if actual != expected {
+                return Err(TlsError::General(
+                    "TLS certificate fingerprint mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(deprecated)]
+impl ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        self.check_cert(end_entity)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+impl ClientCertVerifier for FingerprintVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        self.check_cert(end_entity)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub struct NodeTlsIdentity {
+    pub cert_der: CertificateDer<'static>,
+    key_der: PrivatePkcs8KeyDer<'static>,
+    pub fingerprint: Hash32,
+}
+
+#[allow(deprecated)]
+impl NodeTlsIdentity {
+    pub fn generate(peer_id: &str) -> Result<Self, P2pError> {
+        let subject = if peer_id.trim().is_empty() {
+            "sul-node"
+        } else {
+            peer_id
+        };
+        let certified =
+            rcgen::generate_simple_self_signed(vec![subject.to_string(), "localhost".into()])
+                .map_err(|err| {
+                    P2pError::Transport(format!("failed to generate node TLS cert: {err}"))
+                })?;
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der());
+        let fingerprint = certificate_fingerprint(cert_der.as_ref());
+        Ok(Self {
+            cert_der,
+            key_der,
+            fingerprint,
+        })
+    }
+
+    pub fn server_config(&self) -> Result<Arc<ServerConfig>, P2pError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(FingerprintVerifier {
+            expected_fingerprint: None,
+        });
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| P2pError::Transport(format!("TLS server protocol error: {err}")))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![self.cert_der.clone()],
+                PrivateKeyDer::Pkcs8(self.key_der.clone_key()),
+            )
+            .map_err(|err| P2pError::Transport(format!("TLS server cert error: {err}")))?;
+        Ok(Arc::new(config))
+    }
+
+    pub fn client_config(
+        &self,
+        expected_server_fingerprint: Option<Hash32>,
+    ) -> Result<Arc<ClientConfig>, P2pError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(FingerprintVerifier {
+            expected_fingerprint: expected_server_fingerprint,
+        });
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| P2pError::Transport(format!("TLS client protocol error: {err}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(
+                vec![self.cert_der.clone()],
+                PrivateKeyDer::Pkcs8(self.key_der.clone_key()),
+            )
+            .map_err(|err| P2pError::Transport(format!("TLS client cert error: {err}")))?;
+        Ok(Arc::new(config))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,6 +1968,52 @@ mod tests {
             reward_recipient: "miner".into(),
             txs: Vec::new(),
         }
+    }
+
+    fn authenticated_hello(
+        peer_id: &str,
+        network_id: Hash256,
+        genesis_hash: Hash256,
+        tls_fingerprint: Hash32,
+    ) -> P2pMessage {
+        P2pMessage::Hello {
+            network_id,
+            genesis_hash,
+            peer_id: peer_id.to_string(),
+            tls_fingerprint,
+            auth_proof: compute_hello_proof(
+                &network_id,
+                &network_id,
+                &genesis_hash,
+                peer_id,
+                &tls_fingerprint,
+            ),
+        }
+    }
+
+    fn connect_tls_pair(
+        client: &mut TcpPeerTransport,
+        client_peer_id: &str,
+        server: &mut TcpPeerTransport,
+        expected_fingerprint: Option<Hash32>,
+    ) {
+        let address = server.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let connection = scope.spawn(|| {
+                client.connect_peer_with_fingerprint(client_peer_id, address, expected_fingerprint)
+            });
+            loop {
+                if server.accept_incoming().unwrap() > 0 {
+                    connection.join().unwrap().unwrap();
+                    break;
+                }
+                if connection.is_finished() {
+                    let result = connection.join().unwrap();
+                    panic!("TLS client connection failed before accept: {result:?}");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
     }
 
     fn handshake(
@@ -1828,11 +2430,7 @@ mod tests {
         let mut node = P2pNode::new("local", network, genesis_hash);
         node.handle_message(
             "remote",
-            P2pMessage::Hello {
-                network_id: network,
-                genesis_hash,
-                peer_id: "remote".into(),
-            },
+            P2pNode::new("remote", network, genesis_hash).hello(),
             &mut engine,
             &hasher,
             "miner",
@@ -2055,33 +2653,56 @@ mod tests {
     #[test]
     fn tcp_transport_exchanges_framed_messages_and_enforces_timeouts() {
         let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
-        let addr = server.local_addr().unwrap();
-
         let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
-        client.connect_peer("server", addr).unwrap();
-
-        let accepted = server.accept_incoming().unwrap();
-        assert_eq!(accepted, 1);
+        let server_fingerprint = server.tls_fingerprint();
+        connect_tls_pair(&mut client, "server", &mut server, Some(server_fingerprint));
         let inbound_connection = server.connections.keys().next().unwrap().clone();
 
-        // Sem dados enviados ainda, leitura deve respeitar o timeout e retornar Ok(None).
         assert_eq!(server.receive_framed(&inbound_connection).unwrap(), None);
 
-        let hello = P2pMessage::Hello {
-            network_id: [1; 32],
-            genesis_hash: [2; 32],
-            peer_id: "client".into(),
-        };
+        let network_id = [1; 32];
+        let genesis_hash = [2; 32];
+        let mut client_node = P2pNode::new("client", network_id, genesis_hash)
+            .with_tls_fingerprint(client.tls_fingerprint());
+        let mut server_node = P2pNode::new("server", network_id, genesis_hash)
+            .with_tls_fingerprint(server.tls_fingerprint());
+        let mut client_engine = ChainEngine::new(network_id, 1_000, 125);
+        let mut server_engine = ChainEngine::new(network_id, 1_000, 125);
+        let hasher = MockRandomXHasher;
+
+        let hello = client_node.hello();
         client.send_framed("server", &hello).unwrap();
+        let received_hello = server.receive_framed(&inbound_connection).unwrap().unwrap();
         assert_eq!(
-            server.receive_framed(&inbound_connection).unwrap(),
-            Some(hello)
+            server_node.handle_message(
+                "client",
+                received_hello,
+                &mut server_engine,
+                &hasher,
+                "miner",
+            ),
+            Ok(vec![OutboundPacket {
+                to: "client".into(),
+                message: server_node.status(&server_engine),
+            }])
         );
         assert!(server.is_connected("client"));
 
+        let server_hello = server_node.hello();
+        server.send_framed("client", &server_hello).unwrap();
+        let received_hello = client.receive_framed("server").unwrap().unwrap();
+        client_node
+            .handle_message(
+                "server",
+                received_hello,
+                &mut client_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap();
+
         let ping = P2pMessage::Ping(777);
         client.send_framed("server", &ping).unwrap();
-
         let received = server.receive_framed("client").unwrap();
         assert_eq!(received, Some(ping));
 
@@ -2091,24 +2712,124 @@ mod tests {
     }
 
     #[test]
-    fn tcp_transport_penalizes_and_bans_peer_on_version_or_frame_violations() {
+    fn tcp_transport_rejects_wrong_pinned_tls_fingerprint_during_handshake() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let address = server.local_addr().unwrap();
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let wrong_fingerprint = [0xEE; 32];
+
+        std::thread::scope(|scope| {
+            let connection = scope.spawn(|| {
+                client.connect_peer_with_fingerprint("server", address, Some(wrong_fingerprint))
+            });
+            while !connection.is_finished() {
+                server.accept_incoming().unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(connection.join().unwrap().is_err());
+        });
+
+        assert!(server.connections.is_empty());
+        assert!(!client.is_connected("server"));
+    }
+
+    #[test]
+    fn tcp_transport_rejects_forged_hello_fingerprint_and_auth_proof() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let server_fingerprint = server.tls_fingerprint();
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        connect_tls_pair(&mut client, "server", &mut server, Some(server_fingerprint));
+
+        let network_id = [0xA1; 32];
+        let genesis_hash = [0xA2; 32];
+        let mut node = P2pNode::new("local", network_id, genesis_hash);
+        let mut engine = ChainEngine::new(network_id, 1_000, 125);
+        let hasher = MockRandomXHasher;
+        let client_fingerprint = client.tls_fingerprint();
+
+        let mut forged_proof =
+            authenticated_hello("peer", network_id, genesis_hash, client_fingerprint);
+        if let P2pMessage::Hello { auth_proof, .. } = &mut forged_proof {
+            *auth_proof = [0xFF; 32];
+        }
+        client.send_framed("server", &forged_proof).unwrap();
+        let inbound_id = server.connections.keys().next().unwrap().clone();
+        let received = server.receive_framed(&inbound_id).unwrap().unwrap();
+        assert!(matches!(
+            node.handle_message("peer", received, &mut engine, &hasher, "miner"),
+            Err(P2pError::PeerIdentityMismatch)
+        ));
+
+        let forged_fingerprint = authenticated_hello("peer", network_id, genesis_hash, [0xEE; 32]);
+        client.send_framed("server", &forged_fingerprint).unwrap();
+        assert!(matches!(
+            server.receive_framed("peer"),
+            Err(P2pError::PeerIdentityMismatch)
+        ));
+    }
+
+    #[test]
+    fn peer_rate_limiter_enforces_window_quota_and_resets() {
+        let start = Instant::now();
+        let mut limiter = PeerRateLimiter::new(2, Duration::from_millis(1_000), start);
+
+        assert!(limiter.allow_at(start));
+        assert!(limiter.allow_at(start + Duration::from_millis(100)));
+        assert!(!limiter.allow_at(start + Duration::from_millis(200)));
+        assert!(limiter.allow_at(start + Duration::from_millis(1_001)));
+    }
+
+    #[test]
+    fn tcp_transport_enqueues_with_backpressure_limit() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let server_fingerprint = server.tls_fingerprint();
+        connect_tls_pair(&mut client, "server", &mut server, Some(server_fingerprint));
+
+        for seq in 0..MAX_OUTBOUND_QUEUE_PER_PEER {
+            assert!(client
+                .enqueue_outbound("server", P2pMessage::Ping(seq as u64))
+                .unwrap());
+        }
+
+        assert!(!client
+            .enqueue_outbound("server", P2pMessage::Ping(999_999))
+            .unwrap());
+        assert_eq!(client.backpressure_drops, 1);
+        assert!(client.is_connected("server"));
+    }
+
+    #[test]
+    fn tcp_transport_rejects_incoming_connections_above_max_peers() {
         let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
         let addr = server.local_addr().unwrap();
 
+        let mut holders = Vec::with_capacity(MAX_PEERS);
+        for idx in 0..MAX_PEERS {
+            let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+            connect_tls_pair(&mut client, &format!("peer_{idx}"), &mut server, None);
+            holders.push(client);
+        }
+        assert_eq!(server.connections.len(), MAX_PEERS);
+
+        let extra = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).unwrap();
+        assert_eq!(server.accept_incoming().unwrap(), 0);
+        assert_eq!(server.connections.len(), MAX_PEERS);
+        drop(extra);
+        drop(holders);
+    }
+
+    #[test]
+    fn tcp_transport_penalizes_and_bans_peer_on_version_or_frame_violations() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
         let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
-        client.connect_peer("server", addr).unwrap();
-        server.accept_incoming().unwrap();
+        connect_tls_pair(&mut client, "server", &mut server, None);
         let inbound_connection = server.connections.keys().next().unwrap().clone();
 
         // Send a frame with an incompatible version.
         let mut bad_version_frame = encode_message(&P2pMessage::Ping(1)).unwrap();
         bad_version_frame[8..12].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
-        let mut stream = client
-            .connections
-            .get("server")
-            .unwrap()
-            .try_clone()
-            .unwrap();
+        let stream = client.connections.get_mut("server").unwrap();
         stream.write_all(&bad_version_frame).unwrap();
         stream.flush().unwrap();
 
@@ -2138,5 +2859,97 @@ mod tests {
         let mut cursor = std::io::Cursor::new(forged_header);
         let err = read_framed_message(&mut cursor).unwrap_err();
         assert!(matches!(err, P2pError::MessageTooLarge { .. }));
+    }
+    #[test]
+    fn tcp_transport_rejects_non_hello_before_handshake_and_duplicate_peer_id() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+
+        let mut unhandshaked = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        connect_tls_pair(&mut unhandshaked, "server", &mut server, None);
+        let first_conn = server.connections.keys().next().unwrap().clone();
+
+        unhandshaked
+            .send_framed("server", &P2pMessage::Ping(10))
+            .unwrap();
+        assert!(matches!(
+            server.receive_framed(&first_conn),
+            Err(P2pError::PeerIdentityMismatch)
+        ));
+        assert!(!server.is_connected(&first_conn));
+
+        let mut alice = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        connect_tls_pair(&mut alice, "server", &mut server, None);
+        let alice_conn = server.connections.keys().next().unwrap().clone();
+        alice
+            .send_framed(
+                "server",
+                &authenticated_hello("alice", [1; 32], [2; 32], alice.tls_fingerprint()),
+            )
+            .unwrap();
+        assert!(server.receive_framed(&alice_conn).unwrap().is_some());
+        assert!(server.is_connected("alice"));
+
+        let mut impostor = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        connect_tls_pair(&mut impostor, "server", &mut server, None);
+        let impostor_conn = server
+            .connections
+            .keys()
+            .find(|id| id.as_str() != "alice")
+            .unwrap()
+            .clone();
+        impostor
+            .send_framed(
+                "server",
+                &authenticated_hello("alice", [1; 32], [2; 32], impostor.tls_fingerprint()),
+            )
+            .unwrap();
+        assert!(matches!(
+            server.receive_framed(&impostor_conn),
+            Err(P2pError::PeerIdentityMismatch)
+        ));
+        assert!(server.is_connected("alice"));
+    }
+
+    #[test]
+    fn tcp_transport_reconnects_peer_after_connection_drop() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+        let server_fingerprint = server.tls_fingerprint();
+        connect_tls_pair(&mut client, "server", &mut server, Some(server_fingerprint));
+        let inbound_id = server.connections.keys().next().unwrap().clone();
+
+        // Simula queda/fechamento da conexão atual do cliente e reconexão ao endereço conhecido.
+        client.connections.remove("server");
+        assert!(!client.is_connected("server"));
+        std::thread::scope(|scope| {
+            let reconnect = scope.spawn(|| client.reconnect_peer("server"));
+            loop {
+                if server.accept_incoming().unwrap() > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reconnect.join().unwrap().unwrap();
+        });
+        assert!(client.is_connected("server"));
+
+        client
+            .send_framed(
+                "server",
+                &authenticated_hello(
+                    "reconnected_client",
+                    [1; 32],
+                    [2; 32],
+                    client.tls_fingerprint(),
+                ),
+            )
+            .unwrap();
+        let reconnect_inbound = server
+            .connections
+            .keys()
+            .find(|id| id.as_str() != inbound_id)
+            .unwrap()
+            .clone();
+        assert!(server.receive_framed(&reconnect_inbound).unwrap().is_some());
     }
 }

@@ -14,8 +14,8 @@ use crate::chain_state::{HybridBlockReport, HybridChainError, HybridTx};
 use crate::ledger::{account_id_from_secret, parse_signing_key, TransferTx};
 use crate::monetary::OCCUPANCY_SCALE;
 use crate::p2p::{
-    P2pError, P2pNode, TcpPeerTransport, DEFAULT_TCP_TIMEOUT_MS, PENALTY_INVALID_DATA,
-    PENALTY_PROTOCOL_VIOLATION,
+    P2pError, P2pNode, TcpPeerTransport, DEFAULT_TCP_TIMEOUT_MS, MAX_GLOBAL_MSGS_PER_TICK,
+    PENALTY_INVALID_DATA, PENALTY_PROTOCOL_VIOLATION, PENALTY_RATE_LIMIT,
 };
 use crate::params::ATOMIC_UNITS_PER_DNK;
 use crate::persistence::{DiskStore, PersistenceError};
@@ -542,6 +542,45 @@ pub fn run_node_cli(args: &[String]) -> Result<String, RpcError> {
     run_cli_args(&command_args, &mut rpc, &hasher)
 }
 
+struct ReconnectState {
+    last_attempt: Instant,
+    backoff_secs: u64,
+}
+
+impl ReconnectState {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_attempt: now,
+            backoff_secs: 1,
+        }
+    }
+
+    fn can_retry(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_attempt) >= Duration::from_secs(self.backoff_secs)
+    }
+
+    fn record_attempt(&mut self, now: Instant) {
+        self.last_attempt = now;
+        self.backoff_secs = self.backoff_secs.saturating_mul(2).min(30);
+    }
+
+    fn reset(&mut self) {
+        self.backoff_secs = 1;
+    }
+}
+
+fn queue_message(transport: &mut TcpPeerTransport, peer_id: &str, message: crate::p2p::P2pMessage) {
+    match transport.enqueue_outbound(peer_id, message) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("Outbound queue full for peer {peer_id}; applying backpressure drop");
+        }
+        Err(error) => {
+            eprintln!("Failed to enqueue outbound message for peer {peer_id}: {error}");
+        }
+    }
+}
+
 fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, RpcError> {
     let options = parse_options(args)?;
     reject_unknown_options(&options, &["listen", "peer-id", "peers"])?;
@@ -584,20 +623,17 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
         ));
     }
 
-    let mut node =
-        P2pNode::new(peer_id.clone(), engine.genesis_seed, genesis_hash).with_store(store);
+    let mut node = P2pNode::new(peer_id.clone(), engine.genesis_seed, genesis_hash)
+        .with_tls_fingerprint(transport.tls_fingerprint())
+        .with_store(store);
     for (remote_id, address) in &peer_specs {
         match transport.connect_peer(remote_id.clone(), *address) {
-            Ok(()) => {
-                transport
-                    .send_framed(remote_id, &node.hello())
-                    .map_err(p2p_error)?;
-            }
+            Ok(()) => queue_message(&mut transport, remote_id, node.hello()),
             Err(error) => eprintln!("Could not connect to peer {remote_id}: {error}"),
         }
     }
 
-    let mut reconnect_attempts = HashMap::<String, Instant>::new();
+    let mut reconnect_states = HashMap::<String, ReconnectState>::new();
     let mut logged_peers = HashSet::new();
     println!(
         "P2P node {peer_id} listening on {}; Ctrl+C to stop",
@@ -610,15 +646,23 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
         transport.accept_incoming().map_err(p2p_error)?;
         for accepted_peer in transport.connected_peers() {
             if !peers_before_accept.contains(&accepted_peer) {
-                transport
-                    .send_framed(&accepted_peer, &node.hello())
-                    .map_err(p2p_error)?;
+                queue_message(&mut transport, &accepted_peer, node.hello());
             }
         }
 
+        let mut processed_in_tick = 0;
         for transport_peer in transport.connected_peers() {
+            if processed_in_tick >= MAX_GLOBAL_MSGS_PER_TICK {
+                break;
+            }
+            if !transport.check_and_record_rate_limit(&transport_peer) {
+                let banned = transport.record_violation(&transport_peer, PENALTY_RATE_LIMIT);
+                eprintln!("Rate limit exceeded for peer {transport_peer} (banned={banned})");
+                continue;
+            }
             match transport.receive_framed(&transport_peer) {
                 Ok(Some(message)) => {
+                    processed_in_tick += 1;
                     let remote_id = match &message {
                         crate::p2p::P2pMessage::Hello { peer_id, .. } => peer_id.clone(),
                         _ => transport_peer.clone(),
@@ -637,9 +681,7 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
                                 }
                             }
                             for packet in outbound {
-                                transport
-                                    .send_framed(&packet.to, &packet.message)
-                                    .map_err(p2p_error)?;
+                                queue_message(&mut transport, &packet.to, packet.message);
                             }
                         }
                         Err(error) => {
@@ -661,25 +703,37 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
             }
         }
 
+        for transport_peer in transport.connected_peers() {
+            if let Err(error) = transport.flush_outbound(&transport_peer) {
+                eprintln!("Outbound flush failed for peer {transport_peer}: {error}");
+            }
+        }
+
+        let now = Instant::now();
         for (remote_id, _) in &peer_specs {
             if transport.is_connected(remote_id) {
-                reconnect_attempts.remove(remote_id);
+                if let Some(state) = reconnect_states.get_mut(remote_id) {
+                    state.reset();
+                }
                 continue;
             }
-            let should_retry = reconnect_attempts
+            let should_retry = reconnect_states
                 .get(remote_id)
-                .map_or(true, |last_attempt| {
-                    last_attempt.elapsed() >= Duration::from_secs(5)
-                });
+                .map_or(true, |state| state.can_retry(now));
             if should_retry {
-                reconnect_attempts.insert(remote_id.clone(), Instant::now());
+                let state = reconnect_states
+                    .entry(remote_id.clone())
+                    .or_insert_with(|| ReconnectState::new(now));
+                state.record_attempt(now);
                 match transport.reconnect_peer(remote_id) {
                     Ok(()) => {
-                        transport
-                            .send_framed(remote_id, &node.hello())
-                            .map_err(p2p_error)?;
+                        state.reset();
+                        queue_message(&mut transport, remote_id, node.hello());
                     }
-                    Err(error) => eprintln!("Could not reconnect to peer {remote_id}: {error}"),
+                    Err(error) => eprintln!(
+                        "Could not reconnect to peer {remote_id} (next backoff {}s): {error}",
+                        state.backoff_secs
+                    ),
                 }
             }
         }
