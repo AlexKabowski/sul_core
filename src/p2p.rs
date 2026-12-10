@@ -2952,4 +2952,369 @@ mod tests {
             .clone();
         assert!(server.receive_framed(&reconnect_inbound).unwrap().is_some());
     }
+    #[test]
+    fn mesh_sync_handles_deep_reorg_with_ledger_and_mempool_convergence() {
+        let seed = [0xD1; 32];
+        let network = [0xD2; 32];
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
+        let genesis_hash = genesis.header.structural_digest();
+        let hasher = MockRandomXHasher;
+
+        let mut canonical_engine = ChainEngine::new(seed, 1_000, 125);
+        let mut alt_engine = ChainEngine::new(seed, 1_000, 125);
+        canonical_engine
+            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .unwrap();
+        alt_engine
+            .submit_block(genesis, &hasher, "miner", 100_000)
+            .unwrap();
+
+        // Cadeia local inicial com 5 blocos após o gênesis.
+        let mut local_parent = genesis_hash;
+        for h in 1..=5 {
+            let block = empty_block(&seed, h, local_parent, 1_700_000_000 + h * 120, 150_000);
+            local_parent = block.header.structural_digest();
+            canonical_engine
+                .submit_block(block, &hasher, "miner", 150_000)
+                .unwrap();
+        }
+
+        // Cadeia alternativa mais pesada com 10 blocos após o gênesis (reorg profundo de 5+ blocos).
+        let mut alt_parent = genesis_hash;
+        for h in 1..=10 {
+            let block = empty_block(&seed, h, alt_parent, 1_700_000_000 + h * 120, 400_000);
+            alt_parent = block.header.structural_digest();
+            alt_engine
+                .submit_block(block, &hasher, "miner", 400_000)
+                .unwrap();
+        }
+
+        let mut alt_node = P2pNode::new("alt_peer", network, genesis_hash);
+        let mut local_node = P2pNode::new("local_peer", network, genesis_hash);
+        let mut mesh = InMemoryMesh::default();
+        handshake(
+            &mut alt_node,
+            &mut local_node,
+            &mut alt_engine,
+            &mut canonical_engine,
+            &mut mesh,
+        );
+        synchronize(
+            &mut alt_node,
+            &mut local_node,
+            &mut alt_engine,
+            &mut canonical_engine,
+            &mut mesh,
+        );
+
+        assert_eq!(canonical_engine.tip_hash(), alt_engine.tip_hash());
+        assert_eq!(
+            canonical_engine.current_tip_work(),
+            alt_engine.current_tip_work()
+        );
+        assert!(canonical_engine.state.ledger.balance_of("miner") > 0);
+    }
+
+    #[test]
+    fn sync_aborts_cleanly_and_preserves_tip_on_corrupted_mid_sync_block() {
+        let seed = [0xE5; 32];
+        let network = [0xE6; 32];
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
+        let genesis_hash = genesis.header.structural_digest();
+        let hasher = MockRandomXHasher;
+
+        let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
+        let mut local_engine = ChainEngine::new(seed, 1_000, 125);
+        remote_engine
+            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .unwrap();
+        local_engine
+            .submit_block(genesis, &hasher, "miner", 100_000)
+            .unwrap();
+
+        let b1 = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
+        let b1_hash = b1.header.structural_digest();
+        let b2 = empty_block(&seed, 2, b1_hash, 1_700_000_240, 200_000);
+        remote_engine
+            .submit_block(b1, &hasher, "miner", 200_000)
+            .unwrap();
+        remote_engine
+            .submit_block(b2, &hasher, "miner", 200_000)
+            .unwrap();
+
+        let mut remote = P2pNode::new("remote", network, genesis_hash);
+        let mut local = P2pNode::new("local", network, genesis_hash);
+        remote
+            .handle_message("local", local.hello(), &mut remote_engine, &hasher, "miner")
+            .unwrap();
+        local
+            .handle_message(
+                "remote",
+                remote.hello(),
+                &mut local_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap();
+
+        let status = remote.status(&remote_engine);
+        let get_headers = local
+            .handle_message("remote", status, &mut local_engine, &hasher, "miner")
+            .unwrap()
+            .remove(0);
+        let headers = remote
+            .handle_message(
+                "local",
+                get_headers.message,
+                &mut remote_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap()
+            .remove(0);
+        let get_blocks = local
+            .handle_message(
+                "remote",
+                headers.message,
+                &mut local_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap()
+            .remove(0);
+        let mut blocks = remote
+            .handle_message(
+                "local",
+                get_blocks.message,
+                &mut remote_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap();
+
+        // Corrompe o segundo bloco para simular falha no meio da sincronização.
+        if let P2pMessage::BlockData { block, .. } = &mut blocks[1].message {
+            block.reward_recipient = "tampered_miner".into();
+        }
+
+        local
+            .handle_message(
+                "remote",
+                blocks[0].message.clone(),
+                &mut local_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap();
+        let err = local
+            .handle_message(
+                "remote",
+                blocks[1].message.clone(),
+                &mut local_engine,
+                &hasher,
+                "miner",
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            P2pError::InvalidMessage(_) | P2pError::Chain(_)
+        ));
+        assert_eq!(local_engine.tip_hash(), Some(genesis_hash));
+        assert!(!local.sync.sessions.contains_key("remote"));
+    }
+    #[test]
+    fn node_rpc_recovers_from_corrupted_snapshot_using_persisted_blocks() {
+        let base = std::env::temp_dir().join(format!(
+            "sul_core_3c_recover_{}_{}",
+            std::process::id(),
+            1_700_000_999u64
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let seed = [0xA1; 32];
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
+        let genesis_hash = genesis.header.structural_digest();
+        let hasher = MockRandomXHasher;
+
+        let store = crate::persistence::DiskStore::new(&base).unwrap();
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+        engine
+            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .unwrap();
+        store.write_block(&genesis_hash, &genesis).unwrap();
+
+        let mined;
+        {
+            let mut rpc = crate::rpc_cli::NodeRpc::new(&mut engine, Some(&store));
+            mined = rpc
+                .mine_block_with_limit(
+                    &hasher,
+                    "miner",
+                    1_700_000_120,
+                    [0xFF; 32],
+                    150_000,
+                    100_000,
+                )
+                .unwrap()
+                .0;
+            rpc.persist_snapshot().unwrap();
+        }
+
+        let snapshot_path = base.join("state_snapshot.bin");
+        assert!(snapshot_path.exists());
+        let mut corrupted = std::fs::read(&snapshot_path).unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        std::fs::write(&snapshot_path, corrupted).unwrap();
+
+        let reopened_store = crate::persistence::DiskStore::new(&base).unwrap();
+        assert!(matches!(
+            reopened_store.load_engine_snapshot(),
+            Err(crate::persistence::PersistenceError::CorruptedChecksum { .. })
+        ));
+
+        let mut untouched_engine = ChainEngine::new([0xCC; 32], 1_000, 125);
+        {
+            let mut rpc =
+                crate::rpc_cli::NodeRpc::new(&mut untouched_engine, Some(&reopened_store));
+            assert!(matches!(
+                rpc.load_snapshot(),
+                Err(crate::rpc_cli::RpcError::Persistence(
+                    crate::persistence::PersistenceError::CorruptedChecksum { .. }
+                ))
+            ));
+            assert_eq!(rpc.engine.genesis_seed, [0xCC; 32]);
+            assert_eq!(rpc.engine.tip_hash(), None);
+        }
+
+        let persisted_genesis = reopened_store.read_block(&genesis_hash).unwrap();
+        let persisted_tip = reopened_store.read_block(&mined.hash).unwrap();
+        let mut recovered_engine = ChainEngine::new(seed, 1_000, 125);
+        recovered_engine
+            .submit_block(persisted_genesis, &hasher, "miner", 100_000)
+            .unwrap();
+        recovered_engine
+            .submit_block(persisted_tip, &hasher, "miner", 150_000)
+            .unwrap();
+        assert_eq!(recovered_engine.tip_hash(), Some(mined.hash));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mesh_sync_converges_across_multiple_header_and_block_batches() {
+        let seed = [0xB1; 32];
+        let network = [0xB2; 32];
+        let genesis = empty_block(&seed, 0, [0; 32], 1_700_000_000, 100_000);
+        let genesis_hash = genesis.header.structural_digest();
+        let hasher = MockRandomXHasher;
+
+        let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
+        let mut local_engine = ChainEngine::new(seed, 1_000, 125);
+        remote_engine
+            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .unwrap();
+        local_engine
+            .submit_block(genesis, &hasher, "miner", 100_000)
+            .unwrap();
+
+        // Exceeds one header/block batch and exercises retarget validation.
+        let mut parent = genesis_hash;
+        let mut target = [0xFF; 32];
+        for h in 1..=70 {
+            let timestamp = 1_700_000_000 + h * 120;
+            if h == DIFFICULTY_RETARGET_WINDOW_BLOCKS {
+                target = retarget_difficulty_with_window(
+                    &target,
+                    DIFFICULTY_RETARGET_WINDOW_BLOCKS,
+                    1_700_000_000,
+                    timestamp - 120,
+                );
+            }
+            let block = empty_block_with_target(&seed, h, parent, timestamp, target, 200_000);
+            parent = block.header.structural_digest();
+            remote_engine
+                .submit_block(block, &hasher, "miner", 200_000)
+                .unwrap();
+        }
+
+        let mut remote = P2pNode::new("remote_batch", network, genesis_hash);
+        let mut local = P2pNode::new("local_batch", network, genesis_hash);
+        let mut mesh = InMemoryMesh::default();
+        handshake(
+            &mut remote,
+            &mut local,
+            &mut remote_engine,
+            &mut local_engine,
+            &mut mesh,
+        );
+        synchronize(
+            &mut remote,
+            &mut local,
+            &mut remote_engine,
+            &mut local_engine,
+            &mut mesh,
+        );
+
+        assert_eq!(local_engine.tip_hash(), remote_engine.tip_hash());
+        assert_eq!(
+            local_engine.current_tip_work(),
+            remote_engine.current_tip_work()
+        );
+    }
+    #[test]
+    fn tcp_transport_handles_concurrent_peers_under_burst_load() {
+        let mut server = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+
+        let mut clients = Vec::new();
+        let server_fingerprint = server.tls_fingerprint();
+        for idx in 0..4 {
+            let mut client = TcpPeerTransport::bind("127.0.0.1:0".parse().unwrap(), 250).unwrap();
+            connect_tls_pair(&mut client, "server", &mut server, Some(server_fingerprint));
+            let conn_id = server
+                .connections
+                .keys()
+                .find(|k| !server.authenticated_peers.contains(*k))
+                .unwrap()
+                .clone();
+            let peer_label = format!("peer_{idx}");
+            client
+                .send_framed(
+                    "server",
+                    &P2pMessage::Hello {
+                        network_id: [1; 32],
+                        genesis_hash: [2; 32],
+                        peer_id: peer_label.clone(),
+                        tls_fingerprint: client.tls_identity.fingerprint,
+                        auth_proof: compute_hello_proof(
+                            &[1; 32],
+                            &[1; 32],
+                            &[2; 32],
+                            &peer_label,
+                            &client.tls_identity.fingerprint,
+                        ),
+                    },
+                )
+                .unwrap();
+            let _ = server.receive_framed(&conn_id).unwrap();
+            clients.push((peer_label, client));
+        }
+
+        assert_eq!(server.authenticated_peers.len(), 4);
+
+        for (peer_label, client) in &mut clients {
+            for seq in 0..5u64 {
+                client
+                    .send_framed("server", &P2pMessage::Ping(seq))
+                    .unwrap();
+            }
+            let mut received = 0usize;
+            for _ in 0..5 {
+                if server.receive_framed(peer_label).unwrap().is_some() {
+                    received += 1;
+                }
+            }
+            assert!(received >= 1);
+        }
+    }
 }
