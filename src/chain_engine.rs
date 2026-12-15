@@ -3,6 +3,7 @@ use std::fmt;
 
 use crate::antispam::{challenge_matches_anchor_window, verify_micro_pow, AntiSpamError, Hash32};
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridChainState, HybridTx};
+use crate::ledger::TransferTx;
 use crate::monetary::OCCUPANCY_SCALE;
 use crate::params::{
     ANTI_SPAM_ANCHOR_WINDOW_BLOCKS, DIFFICULTY_RETARGET_WINDOW_BLOCKS, MEDIAN_TIME_PAST_BLOCKS,
@@ -60,12 +61,14 @@ pub enum ChainEngineError {
     MerkleRootMismatch { expected: Hash256, actual: Hash256 },
     EmptyRewardRecipient,
     InvalidOccupancy { actual: u128, max: u128 },
+    OccupancyMismatch { expected: u128, actual: u128 },
     InvalidTransparentAuthorization,
     RewardRecipientMismatch { supplied: String, committed: String },
     ChainWorkOverflow,
     TooManyTransactions { actual: usize, max: usize },
     MempoolFull { max: usize },
     DuplicateTx(Hash256),
+    DuplicateTransparentAuthorization(Hash256),
     DuplicatePendingKeyImage(Key32),
     InvalidTransactionFields,
     InvalidAnchorWindow,
@@ -87,6 +90,10 @@ impl fmt::Display for ChainEngineError {
                     "block occupancy exceeds the allowed scale: {actual} > {max}"
                 )
             }
+            Self::OccupancyMismatch { expected, actual } => write!(
+                f,
+                "block occupancy does not match its contents: expected {expected}, got {actual}"
+            ),
             Self::InvalidTransparentAuthorization => {
                 write!(f, "transparent transaction authorization is invalid")
             }
@@ -103,6 +110,9 @@ impl fmt::Display for ChainEngineError {
             }
             Self::MempoolFull { max } => write!(f, "mempool is full (limit {max})"),
             Self::DuplicateTx(_) => write!(f, "duplicate transaction in mempool"),
+            Self::DuplicateTransparentAuthorization(_) => {
+                write!(f, "duplicate transparent authorization in mempool")
+            }
             Self::DuplicatePendingKeyImage(_) => {
                 write!(f, "key image already pending in mempool")
             }
@@ -212,30 +222,67 @@ pub fn hybrid_tx_digest(tx: &HybridTx) -> Hash256 {
     *hasher.finalize().as_bytes()
 }
 
-/// Calculates the binary Merkle root with BLAKE3, duplicating the final node if necessary.
+pub fn compute_objective_occupancy_ppm(tx_count: usize) -> u128 {
+    let max = MAX_BLOCK_TXS as u128;
+    let count = tx_count.min(MAX_BLOCK_TXS) as u128;
+    (count * OCCUPANCY_SCALE).div_ceil(max)
+}
+
+fn validate_objective_occupancy(
+    block: &Block,
+    occupancy_ppm: u128,
+) -> Result<(), ChainEngineError> {
+    let expected = compute_objective_occupancy_ppm(block.txs.len());
+    if occupancy_ppm != expected {
+        return Err(ChainEngineError::OccupancyMismatch {
+            expected,
+            actual: occupancy_ppm,
+        });
+    }
+    Ok(())
+}
+
+/// Calculates the versioned binary Merkle root with domain-separated nodes.
 pub fn compute_merkle_root(txs: &[HybridTx]) -> Hash256 {
     if txs.is_empty() {
         let mut h = blake3::Hasher::new();
-        h.update(b"SUL_EMPTY_MERKLE_ROOT_V1");
+        h.update(b"SUL_EMPTY_MERKLE_ROOT_V2");
+        h.update(&0u64.to_le_bytes());
         return *h.finalize().as_bytes();
     }
 
-    let mut level: Vec<Hash256> = txs.iter().map(hybrid_tx_digest).collect();
+    let leaf_count = txs.len() as u64;
+    let mut level: Vec<Hash256> = txs
+        .iter()
+        .map(|tx| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"SUL_MERKLE_LEAF_V2");
+            hasher.update(&leaf_count.to_le_bytes());
+            hasher.update(&hybrid_tx_digest(tx));
+            *hasher.finalize().as_bytes()
+        })
+        .collect();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
             let left = level[i];
-            let right = if i + 1 < level.len() {
-                level[i + 1]
+            let node = if i + 1 < level.len() {
+                let right = level[i + 1];
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"SUL_MERKLE_NODE_V2");
+                hasher.update(&leaf_count.to_le_bytes());
+                hasher.update(&left);
+                hasher.update(&right);
+                *hasher.finalize().as_bytes()
             } else {
-                left
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"SUL_MERKLE_ODD_V2");
+                hasher.update(&leaf_count.to_le_bytes());
+                hasher.update(&left);
+                *hasher.finalize().as_bytes()
             };
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"SUL_MERKLE_NODE_V1");
-            hasher.update(&left);
-            hasher.update(&right);
-            next.push(*hasher.finalize().as_bytes());
+            next.push(node);
             i += 2;
         }
         level = next;
@@ -250,7 +297,7 @@ pub fn compute_block_merkle_root(
     occupancy_ppm: u128,
 ) -> Hash256 {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"SUL_BLOCK_CONTENT_ROOT_V1");
+    hasher.update(b"SUL_BLOCK_CONTENT_ROOT_V2");
     hasher.update(&(reward_recipient.len() as u64).to_le_bytes());
     hasher.update(reward_recipient.as_bytes());
     hasher.update(&occupancy_ppm.to_le_bytes());
@@ -260,6 +307,7 @@ pub fn compute_block_merkle_root(
 
 impl Block {
     pub fn verify_merkle_root(&self, occupancy_ppm: u128) -> Result<(), ChainEngineError> {
+        validate_objective_occupancy(self, occupancy_ppm)?;
         if self.reward_recipient.trim().is_empty() {
             return Err(ChainEngineError::EmptyRewardRecipient);
         }
@@ -353,6 +401,20 @@ impl Mempool {
         let id = hybrid_tx_digest(&tx);
         if self.entries.contains_key(&id) {
             return Err(ChainEngineError::DuplicateTx(id));
+        }
+        if let HybridTx::Transparent { tx: transfer, .. } = &tx {
+            let authorization_id = transfer.authorization_id(&[0; 32]);
+            if self.entries.values().any(|pending| {
+                matches!(
+                    pending,
+                    HybridTx::Transparent { tx, .. }
+                        if tx.authorization_id(&[0; 32]) == authorization_id
+                )
+            }) {
+                return Err(ChainEngineError::DuplicateTransparentAuthorization(
+                    authorization_id,
+                ));
+            }
         }
 
         for ki in &key_images {
@@ -615,6 +677,12 @@ impl ChainEngine {
         self.canonical_hashes[start..].to_vec()
     }
 
+    pub fn is_transparent_authorization_consumed(&self, tx: &TransferTx) -> bool {
+        self.state
+            .consumed_transparent_authorizations
+            .contains(&tx.authorization_id(&self.genesis_seed))
+    }
+
     /// Validates and stores a block without changing the canonical chain state.
     pub fn stage_block<H: RandomXHasher>(
         &mut self,
@@ -634,6 +702,7 @@ impl ChainEngine {
                 max: MAX_BLOCK_TXS,
             });
         }
+        validate_objective_occupancy(&block, occupancy_ppm)?;
         block.verify_merkle_root(occupancy_ppm)?;
         let parent_node = if block.header.height == 0 {
             None
@@ -709,6 +778,7 @@ impl ChainEngine {
             });
         }
 
+        validate_objective_occupancy(&block, occupancy_ppm)?;
         block.verify_merkle_root(occupancy_ppm)?;
         let supplied_recipient = miner_id.into();
         if supplied_recipient != block.reward_recipient {
@@ -908,9 +978,16 @@ impl ChainEngine {
         }
 
         let state_ref = &self.state;
+        let genesis_seed = self.genesis_seed;
         self.mempool
             .reinsert_orphan_txs(orphan_txs, &recent, |tx| match tx {
                 HybridTx::Transparent { tx, challenge, .. } => {
+                    if state_ref
+                        .consumed_transparent_authorizations
+                        .contains(&tx.authorization_id(&genesis_seed))
+                    {
+                        return false;
+                    }
                     let Some(bal) = state_ref.ledger.balances.get(&tx.from) else {
                         return false;
                     };
@@ -1024,7 +1101,7 @@ mod tests {
             version: 1,
             height: 0,
             prev_block_hash: [0; 32],
-            merkle_root: compute_block_merkle_root(&[], "alice", 500_000),
+            merkle_root: compute_block_merkle_root(&[], "alice", 0),
             timestamp: 1_700_000_000,
             difficulty_target: [0xFF; 32],
             nonce: 0,
@@ -1035,8 +1112,56 @@ mod tests {
             txs: Vec::new(),
         };
         assert!(matches!(
-            block.verify_merkle_root(500_000),
+            block.verify_merkle_root(0),
             Err(ChainEngineError::MerkleRootMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn merkle_root_distinguishes_unambiguous_odd_leaf_counts() {
+        let tx_a = make_tx(1, 2, 1, [0x11; 32], OCCUPANCY_SCALE);
+        let tx_b = make_tx(2, 3, 2, [0x11; 32], OCCUPANCY_SCALE);
+        let tx_c = make_tx(3, 4, 3, [0x11; 32], OCCUPANCY_SCALE);
+        let three = vec![tx_a, tx_b, tx_c.clone()];
+        let four = vec![three[0].clone(), three[1].clone(), tx_c.clone(), tx_c];
+
+        assert_ne!(compute_merkle_root(&three), compute_merkle_root(&four));
+    }
+
+    #[test]
+    fn block_occupancy_is_derived_from_transaction_count() {
+        assert_eq!(compute_objective_occupancy_ppm(0), 0);
+        assert_eq!(compute_objective_occupancy_ppm(1), 977);
+        assert_eq!(
+            compute_objective_occupancy_ppm(MAX_BLOCK_TXS),
+            OCCUPANCY_SCALE
+        );
+        assert_eq!(
+            compute_objective_occupancy_ppm(MAX_BLOCK_TXS + 1),
+            OCCUPANCY_SCALE
+        );
+
+        let mut engine = ChainEngine::new([0xB1; 32], 1_000, 125);
+        let block = Block {
+            header: BlockHeader {
+                version: 1,
+                height: 0,
+                prev_block_hash: [0; 32],
+                merkle_root: compute_block_merkle_root(&[], "miner", 1),
+                timestamp: 1_700_000_000,
+                difficulty_target: [0xFF; 32],
+                nonce: 0,
+            },
+            reward_recipient: "miner".into(),
+            txs: Vec::new(),
+        };
+
+        assert!(matches!(
+            engine.submit_block(block, &MockRandomXHasher, "miner", 1),
+            Err(ChainEngineError::OccupancyMismatch {
+                expected: 0,
+                actual: 1
+            })
         ));
     }
 
@@ -1094,7 +1219,7 @@ mod tests {
     fn stage_and_submit_enforce_parent_mtp_and_retarget_rules() {
         let seed = [0x19; 32];
         let hasher = MockRandomXHasher;
-        let occupancy = OCCUPANCY_SCALE / 2;
+        let occupancy = 0;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
         let (genesis, genesis_hash) = mine_valid_header(
             &hasher,
@@ -1193,7 +1318,7 @@ mod tests {
         let target = [0xFFu8; 32];
 
         let mut engine = ChainEngine::new(genesis, 1_000, 125);
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
 
         let (genesis_header, genesis_hash) = mine_valid_header(
             &hasher,
@@ -1292,7 +1417,8 @@ mod tests {
 
         let mut engine = ChainEngine::new(genesis, 1_000, 125);
 
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
+        let tx_occ = compute_objective_occupancy_ppm(1);
         let (genesis_header, genesis_hash) = mine_valid_header(
             &hasher,
             &genesis,
@@ -1341,9 +1467,9 @@ mod tests {
         let tip_before = engine.tip_hash();
         assert_eq!(tip_before, Some(canonical_hash));
 
-        let bad_tx = make_tx(90, 91, 1_000, genesis_hash, occ);
+        let bad_tx = make_tx(90, 91, 1_000, genesis_hash, tx_occ);
         let bad_merkle =
-            compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork", occ);
+            compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork", tx_occ);
         let (bad_header, bad_hash) = mine_valid_header(
             &hasher,
             &genesis,
@@ -1362,7 +1488,7 @@ mod tests {
                 },
                 &hasher,
                 "miner_bad_fork",
-                occ,
+                tx_occ,
             ),
             Err(ChainEngineError::ReorgFailed(_))
         ));
@@ -1373,9 +1499,9 @@ mod tests {
             bad_hash,
             1_700_000_241,
             "miner_bad_tip",
-            occ,
+            0,
         );
-        let result = engine.submit_block(bad_tip, &hasher, "miner_bad_tip", occ);
+        let result = engine.submit_block(bad_tip, &hasher, "miner_bad_tip", 0);
 
         assert!(matches!(
             result,
@@ -1471,7 +1597,7 @@ mod tests {
     #[test]
     fn chain_engine_stores_genesis_parameters_and_block_occupancy() {
         let genesis_seed = [0xAA; 32];
-        let occupancy_ppm = 234_567;
+        let occupancy_ppm = 0;
         let mut engine = ChainEngine::new(genesis_seed, 1_000, 125);
         let block = Block {
             header: BlockHeader {
@@ -1503,50 +1629,30 @@ mod tests {
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(genesis_seed, 1_000, 125);
         let (genesis_block, genesis_hash) =
-            empty_block(&hasher, &genesis_seed, 0, [0; 32], 1_700_000_000, 100_000);
+            empty_block(&hasher, &genesis_seed, 0, [0; 32], 1_700_000_000, 0);
         engine
-            .submit_block(genesis_block, &hasher, "miner", 100_000)
+            .submit_block(genesis_block, &hasher, "miner", 0)
             .unwrap();
 
-        let (canonical_child, _) = empty_block(
-            &hasher,
-            &genesis_seed,
-            1,
-            genesis_hash,
-            1_700_000_120,
-            200_000,
-        );
+        let (canonical_child, _) =
+            empty_block(&hasher, &genesis_seed, 1, genesis_hash, 1_700_000_120, 0);
         engine
-            .submit_block(canonical_child, &hasher, "miner", 200_000)
+            .submit_block(canonical_child, &hasher, "miner", 0)
             .unwrap();
 
-        let (fork_child, fork_child_hash) = empty_block(
-            &hasher,
-            &genesis_seed,
-            1,
-            genesis_hash,
-            1_700_000_121,
-            300_000,
-        );
+        let (fork_child, fork_child_hash) =
+            empty_block(&hasher, &genesis_seed, 1, genesis_hash, 1_700_000_121, 0);
         assert!(matches!(
-            engine.submit_block(fork_child, &hasher, "miner", 300_000),
+            engine.submit_block(fork_child, &hasher, "miner", 0),
             Err(ChainEngineError::ReorgFailed(_))
         ));
 
         engine.state.monetary.quarter_start_supply = 2_000 * ATOMIC_UNITS_PER_SUL;
         engine.state.monetary.annual_emission_bps = 333;
 
-        let (fork_tip, _) = empty_block(
-            &hasher,
-            &genesis_seed,
-            2,
-            fork_child_hash,
-            1_700_000_241,
-            400_000,
-        );
-        engine
-            .submit_block(fork_tip, &hasher, "miner", 400_000)
-            .unwrap();
+        let (fork_tip, _) =
+            empty_block(&hasher, &genesis_seed, 2, fork_child_hash, 1_700_000_241, 0);
+        engine.submit_block(fork_tip, &hasher, "miner", 0).unwrap();
 
         assert_eq!(
             engine.state.monetary.quarter_start_supply,
@@ -1554,7 +1660,7 @@ mod tests {
         );
         assert_eq!(engine.state.monetary.annual_emission_bps, 125);
         let tip = engine.tip_hash().unwrap();
-        assert_eq!(engine.nodes[&tip].occupancy_ppm, 400_000);
+        assert_eq!(engine.nodes[&tip].occupancy_ppm, 0);
     }
 
     #[test]
@@ -1587,8 +1693,26 @@ mod tests {
 
         mempool.insert_tx(tx.clone(), &[]).unwrap();
         assert!(matches!(
-            mempool.insert_tx(tx, &[]),
+            mempool.insert_tx(tx.clone(), &[]),
             Err(ChainEngineError::DuplicateTx(_))
+        ));
+        let HybridTx::Transparent {
+            tx: transfer,
+            mut challenge,
+            ..
+        } = tx
+        else {
+            unreachable!()
+        };
+        challenge.prev_block_hash = [0x12; 32];
+        let changed_stamp = HybridTx::Transparent {
+            tx: transfer,
+            nonce: solve_micro_pow(&challenge),
+            challenge,
+        };
+        assert!(matches!(
+            mempool.insert_tx(changed_stamp, &[]),
+            Err(ChainEngineError::DuplicateTransparentAuthorization(_))
         ));
     }
 
@@ -1596,7 +1720,8 @@ mod tests {
     fn staged_multi_block_reorg_and_paginated_sync_converge() {
         let seed = [0x31u8; 32];
         let hasher = MockRandomXHasher;
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
+        let tx_occ = compute_objective_occupancy_ppm(1);
         let mut engine = ChainEngine::new(seed, 10_000_000, 125);
         let bob = test_account(2);
         let alice = test_account(1);
@@ -1630,7 +1755,8 @@ mod tests {
             .unwrap();
         let alice_reward = engine.state.ledger.balance_of(&alice);
         let transfer_amount_atomic = alice_reward / 2;
-        let transfer_discount = MonetaryState::calculate_tx_discount(transfer_amount_atomic, occ);
+        let transfer_discount =
+            MonetaryState::calculate_tx_discount(transfer_amount_atomic, tx_occ);
         assert!(transfer_amount_atomic > 0);
         assert!(alice_reward >= transfer_amount_atomic + transfer_discount);
 
@@ -1646,7 +1772,7 @@ mod tests {
             prev_block_hash: pre_hash,
             tx_digest: transfer.digest(),
             amount_atomic: transfer.amount_atomic,
-            occupancy_ppm: occ,
+            occupancy_ppm: OCCUPANCY_SCALE,
         };
         let nonce = solve_micro_pow(&challenge);
         let tx_b1 = HybridTx::Transparent {
@@ -1656,7 +1782,7 @@ mod tests {
         };
 
         let (fork_2, fork_2_hash) = {
-            let m = compute_block_merkle_root(std::slice::from_ref(&tx_b1), "fork_m2", occ);
+            let m = compute_block_merkle_root(std::slice::from_ref(&tx_b1), "fork_m2", tx_occ);
             let (h, hash) =
                 mine_valid_header(&hasher, &seed, 2, pre_hash, m, 1_700_000_241, [0xFF; 32]);
             (
@@ -1678,7 +1804,7 @@ mod tests {
             occ,
         );
 
-        engine.stage_block(fork_2, &hasher, occ).unwrap();
+        engine.stage_block(fork_2, &hasher, tx_occ).unwrap();
         engine.stage_block(fork_3, &hasher, occ).unwrap();
         let report = engine.activate_chain(fork_3_hash, &hasher).unwrap();
 
@@ -1717,7 +1843,8 @@ mod tests {
         let genesis = [0x44u8; 32];
         let hasher = MockRandomXHasher;
         let target = [0xFFu8; 32];
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
+        let tx_occ = compute_objective_occupancy_ppm(1);
 
         let mut engine = ChainEngine::new(genesis, 1_000, 125);
         let sender = test_account(1);
@@ -1771,9 +1898,9 @@ mod tests {
         let state_before = engine.state.clone();
 
         // The competing branch contains a transfer that exceeds the sender's balance.
-        let overdraw_tx = make_tx(1, 2, 500, gen_hash, occ);
+        let overdraw_tx = make_tx(1, 2, 500, gen_hash, OCCUPANCY_SCALE);
         let fork_merkle =
-            compute_block_merkle_root(std::slice::from_ref(&overdraw_tx), "miner_f1", occ);
+            compute_block_merkle_root(std::slice::from_ref(&overdraw_tx), "miner_f1", tx_occ);
         let (fork_1_hdr, fork_1_hash) = mine_valid_header(
             &hasher,
             &genesis,
@@ -1793,7 +1920,7 @@ mod tests {
                 },
                 &hasher,
                 "miner_f1",
-                occ,
+                tx_occ,
             ),
             Err(ChainEngineError::ReorgFailed(_))
         ));
@@ -1821,7 +1948,7 @@ mod tests {
     fn mempool_prunes_stale_anchors_outside_window_on_block_submission() {
         let seed = [0x55u8; 32];
         let hasher = MockRandomXHasher;
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
 
         let (gen_hdr, gen_hash) = mine_valid_header(
@@ -1901,7 +2028,7 @@ mod tests {
     fn stage_and_submit_reject_unsupported_header_version() {
         let seed = [0x66u8; 32];
         let hasher = MockRandomXHasher;
-        let occ = OCCUPANCY_SCALE / 2;
+        let occ = 0;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
 
         let invalid_version_block = Block {
@@ -1942,7 +2069,9 @@ mod tests {
     fn reorg_reinserts_valid_orphan_txs_and_drops_invalid_ones() {
         let seed = [0x77u8; 32];
         let hasher = MockRandomXHasher;
-        let occ = OCCUPANCY_SCALE / 2;
+        let empty_occ = 0;
+        let one_tx_occ = compute_objective_occupancy_ppm(1);
+        let two_tx_occ = compute_objective_occupancy_ppm(2);
         let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
 
         let sender = test_account(1);
@@ -1954,7 +2083,7 @@ mod tests {
             &seed,
             0,
             [0; 32],
-            compute_block_merkle_root(&[], &sender, occ),
+            compute_block_merkle_root(&[], &sender, empty_occ),
             1_700_000_000,
             [0xFF; 32],
         );
@@ -1967,16 +2096,16 @@ mod tests {
                 },
                 &hasher,
                 sender.clone(),
-                occ,
+                empty_occ,
             )
             .unwrap();
 
         let initial_sender_balance = engine.state.ledger.balance_of(&sender);
         // The canonical block includes transactions of different amounts from the genesis miner.
-        let valid_orphan_tx = make_tx(1, 2, 10, gen_hash, occ);
-        let overdraw_orphan_tx = make_tx(1, 2, 900, gen_hash, occ);
+        let valid_orphan_tx = make_tx(1, 2, 10, gen_hash, OCCUPANCY_SCALE);
+        let overdraw_orphan_tx = make_tx(1, 2, 900, gen_hash, OCCUPANCY_SCALE);
         let canon_1_txs = vec![valid_orphan_tx.clone(), overdraw_orphan_tx];
-        let canon_1_mr = compute_block_merkle_root(&canon_1_txs, &valid_receiver, occ);
+        let canon_1_mr = compute_block_merkle_root(&canon_1_txs, &valid_receiver, two_tx_occ);
         let (canon_1_hdr, canon_1_hash) = mine_valid_header(
             &hasher,
             &seed,
@@ -1995,7 +2124,7 @@ mod tests {
                 },
                 &hasher,
                 valid_receiver.clone(),
-                occ,
+                two_tx_occ,
             )
             .unwrap();
         assert_eq!(engine.tip_hash(), Some(canon_1_hash));
@@ -2003,7 +2132,7 @@ mod tests {
 
         // Spend down the genesis miner's balance so only the smaller orphan remains affordable.
         let drain_amount_sul = initial_sender_balance / ATOMIC_UNITS_PER_SUL - 100;
-        let drain_tx = make_tx(1, 2, drain_amount_sul, gen_hash, occ);
+        let drain_tx = make_tx(1, 2, drain_amount_sul, gen_hash, OCCUPANCY_SCALE);
         let fork_1_txs = vec![drain_tx];
 
         // The competing branch must add a second block to exceed canonical chainwork.
@@ -2014,7 +2143,7 @@ mod tests {
             &seed,
             1,
             gen_hash,
-            compute_block_merkle_root(&fork_1_txs, &valid_receiver, occ),
+            compute_block_merkle_root(&fork_1_txs, &valid_receiver, one_tx_occ),
             1_700_000_121,
             fork_target,
         );
@@ -2027,7 +2156,7 @@ mod tests {
                 },
                 &hasher,
                 valid_receiver,
-                occ,
+                one_tx_occ,
             ),
             Err(ChainEngineError::ReorgFailed(_))
         ));
@@ -2037,7 +2166,7 @@ mod tests {
             &seed,
             2,
             fork_1_hash,
-            compute_block_merkle_root(&[], "miner_f2", occ),
+            compute_block_merkle_root(&[], "miner_f2", empty_occ),
             1_700_000_241,
             fork_target,
         );
@@ -2050,7 +2179,7 @@ mod tests {
                 },
                 &hasher,
                 "miner_f2",
-                occ,
+                empty_occ,
             )
             .unwrap();
 

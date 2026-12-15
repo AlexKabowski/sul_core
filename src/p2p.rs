@@ -686,7 +686,7 @@ pub struct PeerInfo {
     pub tip_work: ChainWork,
 }
 
-/// P2P synchronization is controlled-trust only while occupancy is not consensus-committed.
+/// P2P announcement committed to the block header and validated against its contents.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeaderAnnouncement {
     pub hash: Hash256,
@@ -1249,6 +1249,14 @@ impl P2pNode {
             }
             P2pMessage::AnnounceTx(tx) => {
                 self.peer(from)?;
+                if let HybridTx::Transparent { tx: transfer, .. } = &tx {
+                    if engine.is_transparent_authorization_consumed(transfer) {
+                        let id = transfer.authorization_id(&engine.genesis_seed);
+                        return Err(P2pError::InvalidTransaction(ChainEngineError::Chain(
+                            HybridChainError::ReplayTransparentAuthorization(id),
+                        )));
+                    }
+                }
                 if let HybridTx::Confidential {
                     tx: confidential_tx,
                     challenge,
@@ -1283,6 +1291,7 @@ impl P2pNode {
                             }
                         }
                         Err(ChainEngineError::DuplicateTx(_))
+                        | Err(ChainEngineError::DuplicateTransparentAuthorization(_))
                         | Err(ChainEngineError::DuplicatePendingKeyImage(_)) => {
                             self.remember_tx(digest);
                         }
@@ -2050,13 +2059,13 @@ mod tests {
         parent_hash: Hash256,
         timestamp: u64,
         difficulty_target: Hash256,
-        occupancy_ppm: u128,
+        _occupancy_ppm: u128,
     ) -> Block {
         let mut header = BlockHeader {
             version: 1,
             height,
             prev_block_hash: parent_hash,
-            merkle_root: compute_block_merkle_root(&[], "miner", occupancy_ppm),
+            merkle_root: compute_block_merkle_root(&[], "miner", 0),
             timestamp,
             difficulty_target,
             nonce: 0,
@@ -2215,14 +2224,14 @@ mod tests {
         let mut right_engine = ChainEngine::new(seed, 1_000, 125);
         let hasher = MockRandomXHasher;
         left_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         right_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
         let child = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         left_engine
-            .submit_block(child, &hasher, "miner", 200_000)
+            .submit_block(child, &hasher, "miner", 0)
             .unwrap();
 
         let mut left_node = P2pNode::new("left", network, genesis_hash);
@@ -2260,29 +2269,29 @@ mod tests {
         let mut left_engine = ChainEngine::new(seed, 1_000, 125);
         let mut right_engine = ChainEngine::new(seed, 1_000, 125);
         left_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         right_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
 
         let left_child = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         let left_child_hash = left_child.header.structural_digest();
         left_engine
-            .submit_block(left_child, &hasher, "miner", 200_000)
+            .submit_block(left_child, &hasher, "miner", 0)
             .unwrap();
         left_engine
             .submit_block(
                 empty_block(&seed, 2, left_child_hash, 1_700_000_240, 300_000),
                 &hasher,
                 "miner",
-                300_000,
+                0,
             )
             .unwrap();
 
         let right_child = empty_block(&seed, 1, genesis_hash, 1_700_000_121, 400_000);
         right_engine
-            .submit_block(right_child, &hasher, "miner", 400_000)
+            .submit_block(right_child, &hasher, "miner", 0)
             .unwrap();
 
         let store_dir =
@@ -2334,10 +2343,10 @@ mod tests {
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
         let mut local_engine = ChainEngine::new(seed, 1_000, 125);
         remote_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         local_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
 
         let mut remote_parent = genesis_hash;
@@ -2362,7 +2371,7 @@ mod tests {
             );
             remote_parent = block.header.structural_digest();
             remote_engine
-                .submit_block(block, &hasher, "miner", 200_000)
+                .submit_block(block, &hasher, "miner", 0)
                 .unwrap();
         }
 
@@ -2388,7 +2397,7 @@ mod tests {
             );
             local_parent = block.header.structural_digest();
             local_engine
-                .submit_block(block, &hasher, "miner", 300_000)
+                .submit_block(block, &hasher, "miner", 0)
                 .unwrap();
         }
 
@@ -2427,22 +2436,22 @@ mod tests {
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
         let mut local_engine = ChainEngine::new(seed, 1_000, 125);
         remote_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         local_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
         let first = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 100_000);
         let first_hash = first.header.structural_digest();
         remote_engine
-            .submit_block(first, &hasher, "miner", 100_000)
+            .submit_block(first, &hasher, "miner", 0)
             .unwrap();
         remote_engine
             .submit_block(
                 empty_block(&seed, 2, first_hash, 1_700_000_240, 100_000),
                 &hasher,
                 "miner",
-                100_000,
+                0,
             )
             .unwrap();
 
@@ -2528,9 +2537,7 @@ mod tests {
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
-        engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
-            .unwrap();
+        engine.submit_block(genesis, &hasher, "miner", 0).unwrap();
         let mut node = P2pNode::new("local", network, genesis_hash);
         node.handle_message(
             "remote",
@@ -2587,9 +2594,7 @@ mod tests {
         let genesis_hash = genesis.header.structural_digest();
         let hasher = MockRandomXHasher;
         let mut engine = ChainEngine::new(seed, 1_000, 125);
-        engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
-            .unwrap();
+        engine.submit_block(genesis, &hasher, "miner", 0).unwrap();
 
         let same_timestamp = empty_block(&seed, 1, genesis_hash, 1_700_000_000, 200_000);
         let announcement = header_announcement(StoredBlockInfo {
@@ -2683,7 +2688,7 @@ mod tests {
         let mut downstream_engine = ChainEngine::new(seed, 1_000, 125);
         for engine in [&mut left_engine, &mut right_engine, &mut downstream_engine] {
             engine
-                .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+                .submit_block(genesis.clone(), &hasher, "miner", 0)
                 .unwrap();
         }
 
@@ -3067,10 +3072,10 @@ mod tests {
         let mut canonical_engine = ChainEngine::new(seed, 1_000, 125);
         let mut alt_engine = ChainEngine::new(seed, 1_000, 125);
         canonical_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         alt_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
 
         // Cadeia local inicial com 5 blocos após o gênesis.
@@ -3079,7 +3084,7 @@ mod tests {
             let block = empty_block(&seed, h, local_parent, 1_700_000_000 + h * 120, 150_000);
             local_parent = block.header.structural_digest();
             canonical_engine
-                .submit_block(block, &hasher, "miner", 150_000)
+                .submit_block(block, &hasher, "miner", 0)
                 .unwrap();
         }
 
@@ -3088,9 +3093,7 @@ mod tests {
         for h in 1..=10 {
             let block = empty_block(&seed, h, alt_parent, 1_700_000_000 + h * 120, 400_000);
             alt_parent = block.header.structural_digest();
-            alt_engine
-                .submit_block(block, &hasher, "miner", 400_000)
-                .unwrap();
+            alt_engine.submit_block(block, &hasher, "miner", 0).unwrap();
         }
 
         let mut alt_node = P2pNode::new("alt_peer", network, genesis_hash);
@@ -3130,21 +3133,17 @@ mod tests {
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
         let mut local_engine = ChainEngine::new(seed, 1_000, 125);
         remote_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         local_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
 
         let b1 = empty_block(&seed, 1, genesis_hash, 1_700_000_120, 200_000);
         let b1_hash = b1.header.structural_digest();
         let b2 = empty_block(&seed, 2, b1_hash, 1_700_000_240, 200_000);
-        remote_engine
-            .submit_block(b1, &hasher, "miner", 200_000)
-            .unwrap();
-        remote_engine
-            .submit_block(b2, &hasher, "miner", 200_000)
-            .unwrap();
+        remote_engine.submit_block(b1, &hasher, "miner", 0).unwrap();
+        remote_engine.submit_block(b2, &hasher, "miner", 0).unwrap();
 
         let mut remote = P2pNode::new("remote", network, genesis_hash);
         let mut local = P2pNode::new("local", network, genesis_hash);
@@ -3243,7 +3242,7 @@ mod tests {
         let store = crate::persistence::DiskStore::new(&base).unwrap();
         let mut engine = ChainEngine::new(seed, 1_000, 125);
         engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         store.write_block(&genesis_hash, &genesis).unwrap();
 
@@ -3251,14 +3250,7 @@ mod tests {
         {
             let mut rpc = crate::rpc_cli::NodeRpc::new(&mut engine, Some(&store));
             mined = rpc
-                .mine_block_with_limit(
-                    &hasher,
-                    "miner",
-                    1_700_000_120,
-                    [0xFF; 32],
-                    150_000,
-                    100_000,
-                )
+                .mine_block_with_limit(&hasher, "miner", 1_700_000_120, [0xFF; 32], 0, 100_000)
                 .unwrap()
                 .0;
             rpc.persist_snapshot().unwrap();
@@ -3295,10 +3287,10 @@ mod tests {
         let persisted_tip = reopened_store.read_block(&mined.hash).unwrap();
         let mut recovered_engine = ChainEngine::new(seed, 1_000, 125);
         recovered_engine
-            .submit_block(persisted_genesis, &hasher, "miner", 100_000)
+            .submit_block(persisted_genesis, &hasher, "miner", 0)
             .unwrap();
         recovered_engine
-            .submit_block(persisted_tip, &hasher, "miner", 150_000)
+            .submit_block(persisted_tip, &hasher, "miner", 0)
             .unwrap();
         assert_eq!(recovered_engine.tip_hash(), Some(mined.hash));
 
@@ -3316,10 +3308,10 @@ mod tests {
         let mut remote_engine = ChainEngine::new(seed, 1_000, 125);
         let mut local_engine = ChainEngine::new(seed, 1_000, 125);
         remote_engine
-            .submit_block(genesis.clone(), &hasher, "miner", 100_000)
+            .submit_block(genesis.clone(), &hasher, "miner", 0)
             .unwrap();
         local_engine
-            .submit_block(genesis, &hasher, "miner", 100_000)
+            .submit_block(genesis, &hasher, "miner", 0)
             .unwrap();
 
         // Exceeds one header/block batch and exercises retarget validation.
@@ -3338,7 +3330,7 @@ mod tests {
             let block = empty_block_with_target(&seed, h, parent, timestamp, target, 200_000);
             parent = block.header.structural_digest();
             remote_engine
-                .submit_block(block, &hasher, "miner", 200_000)
+                .submit_block(block, &hasher, "miner", 0)
                 .unwrap();
         }
 

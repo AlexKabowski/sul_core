@@ -29,6 +29,7 @@ pub struct HybridChainState {
     pub ledger: Ledger,
     pub spent_key_images: KeyImageSet,
     pub valid_outputs: ValidOutputSet,
+    pub consumed_transparent_authorizations: HashSet<Hash256>,
     pub monetary: MonetaryState,
 }
 
@@ -45,9 +46,12 @@ pub struct HybridBlockReport {
 pub enum HybridChainError {
     Consensus(ConsensusError),
     InvalidOccupancy { actual: u128, max: u128 },
+    OccupancyMismatch { expected: u128, actual: u128 },
     Ledger(LedgerError),
     Privacy(PrivacyError),
     Monetary(MonetaryError),
+    ReplayTransparentAuthorization(Hash256),
+    InsufficientChallengeOccupancy { required: u128, actual: u128 },
 }
 
 impl fmt::Display for HybridChainError {
@@ -60,9 +64,20 @@ impl fmt::Display for HybridChainError {
                     "block occupancy exceeds the allowed scale: {actual} > {max}"
                 )
             }
+            Self::OccupancyMismatch { expected, actual } => write!(
+                f,
+                "block occupancy does not match its contents: expected {expected}, got {actual}"
+            ),
             Self::Ledger(e) => write!(f, "ledger error: {e}"),
             Self::Privacy(e) => write!(f, "privacy error: {e}"),
             Self::Monetary(e) => write!(f, "monetary error: {e}"),
+            Self::ReplayTransparentAuthorization(id) => {
+                write!(f, "transparent authorization already consumed: {id:?}")
+            }
+            Self::InsufficientChallengeOccupancy { required, actual } => write!(
+                f,
+                "transaction challenge occupancy is insufficient: {actual} < {required}"
+            ),
         }
     }
 }
@@ -99,6 +114,7 @@ impl HybridChainState {
             ledger: Ledger::new(),
             spent_key_images: KeyImageSet::new(),
             valid_outputs: ValidOutputSet::new(),
+            consumed_transparent_authorizations: HashSet::new(),
             monetary: MonetaryState::new(initial_supply_sul, initial_emission_bps),
         }
     }
@@ -118,6 +134,13 @@ impl HybridChainState {
             return Err(HybridChainError::InvalidOccupancy {
                 actual: occupancy_ppm,
                 max: OCCUPANCY_SCALE,
+            });
+        }
+        let expected_occupancy = crate::chain_engine::compute_objective_occupancy_ppm(txs.len());
+        if occupancy_ppm != expected_occupancy {
+            return Err(HybridChainError::OccupancyMismatch {
+                expected: expected_occupancy,
+                actual: occupancy_ppm,
             });
         }
         if let Some(p) = parent {
@@ -151,6 +174,7 @@ impl HybridChainState {
         let mut extra_discounts = 0u128;
         let mut new_outputs = Vec::<StealthOutput>::new();
         let mut new_output_keys = HashSet::new();
+        let mut new_transparent_authorizations = HashSet::new();
 
         for item in txs {
             match item {
@@ -159,6 +183,10 @@ impl HybridChainState {
                     challenge,
                     nonce,
                 } => {
+                    if challenge.occupancy_ppm > OCCUPANCY_SCALE {
+                        rejected_spam += 1;
+                        continue;
+                    }
                     if !challenge_matches_anchor_window(challenge, anchor_hashes) {
                         rejected_spam += 1;
                         continue;
@@ -166,14 +194,33 @@ impl HybridChainState {
                     if !challenge.matches_transaction_fields(
                         tx.digest(),
                         tx.amount_atomic,
-                        occupancy_ppm,
+                        challenge.occupancy_ppm,
                     ) {
                         rejected_spam += 1;
                         continue;
                     }
+                    if challenge.occupancy_ppm < occupancy_ppm {
+                        self.rollback(ledger_snap, keys_snap, outputs_snap, monetary_snap);
+                        return Err(HybridChainError::InsufficientChallengeOccupancy {
+                            required: occupancy_ppm,
+                            actual: challenge.occupancy_ppm,
+                        });
+                    }
                     if verify_micro_pow(challenge, *nonce).is_err() {
                         rejected_spam += 1;
                         continue;
+                    }
+
+                    let authorization_id = tx.authorization_id(genesis_seed);
+                    if self
+                        .consumed_transparent_authorizations
+                        .contains(&authorization_id)
+                        || !new_transparent_authorizations.insert(authorization_id)
+                    {
+                        self.rollback(ledger_snap, keys_snap, outputs_snap, monetary_snap);
+                        return Err(HybridChainError::ReplayTransparentAuthorization(
+                            authorization_id,
+                        ));
                     }
 
                     let discount =
@@ -191,6 +238,10 @@ impl HybridChainState {
                     challenge,
                     nonce,
                 } => {
+                    if challenge.occupancy_ppm > OCCUPANCY_SCALE {
+                        rejected_spam += 1;
+                        continue;
+                    }
                     if !challenge_matches_anchor_window(challenge, anchor_hashes) {
                         rejected_spam += 1;
                         continue;
@@ -198,10 +249,17 @@ impl HybridChainState {
                     if !challenge.matches_transaction_fields(
                         tx.digest(),
                         tx.discount_atomic,
-                        occupancy_ppm,
+                        challenge.occupancy_ppm,
                     ) {
                         rejected_spam += 1;
                         continue;
+                    }
+                    if challenge.occupancy_ppm < occupancy_ppm {
+                        self.rollback(ledger_snap, keys_snap, outputs_snap, monetary_snap);
+                        return Err(HybridChainError::InsufficientChallengeOccupancy {
+                            required: occupancy_ppm,
+                            actual: challenge.occupancy_ppm,
+                        });
                     }
                     if verify_micro_pow(challenge, *nonce).is_err() {
                         rejected_spam += 1;
@@ -283,6 +341,8 @@ impl HybridChainState {
                 return Err(PrivacyError::DuplicateStealthOutput(output.one_time_pub).into());
             }
         }
+        self.consumed_transparent_authorizations
+            .extend(new_transparent_authorizations);
 
         Ok(HybridBlockReport {
             block_hash,
@@ -334,7 +394,7 @@ mod tests {
             .ledger
             .set_balance(bob.clone(), 500 * ATOMIC_UNITS_PER_SUL);
 
-        let occupancy_ppm = OCCUPANCY_SCALE / 2;
+        let occupancy_ppm = crate::chain_engine::compute_objective_occupancy_ppm(3);
         let amount = 10 * ATOMIC_UNITS_PER_SUL;
         let discount = crate::params::MAX_TX_DISCOUNT_ATOMIC;
         let prev_block_hash = [0u8; 32];
@@ -494,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn block_challenge_occupancy_must_match_applied_occupancy() {
+    fn block_challenge_cannot_understate_applied_occupancy() {
         let mut chain = HybridChainState::new(1_000, 125);
         let alice = test_account(1);
         let bob = test_account(2);
@@ -531,20 +591,20 @@ mod tests {
             header.nonce = header.nonce.wrapping_add(1);
         }
 
-        let report = chain
-            .apply_hybrid_block(
-                None,
-                &header,
-                &hasher,
-                &genesis_seed,
-                &[tx],
-                &[],
-                "miner",
-                OCCUPANCY_SCALE,
-            )
-            .unwrap();
-        assert_eq!(report.transparent_applied, 0);
-        assert_eq!(report.rejected_spam, 1);
+        let result = chain.apply_hybrid_block(
+            None,
+            &header,
+            &hasher,
+            &genesis_seed,
+            &[tx],
+            &[],
+            "miner",
+            crate::chain_engine::compute_objective_occupancy_ppm(1),
+        );
+        assert!(matches!(
+            result,
+            Err(HybridChainError::InsufficientChallengeOccupancy { .. })
+        ));
         assert_eq!(chain.ledger.balance_of(&alice), 10 * ATOMIC_UNITS_PER_SUL);
     }
 
@@ -577,5 +637,143 @@ mod tests {
         ));
         assert_eq!(chain.ledger.balances, before.ledger.balances);
         assert_eq!(chain.monetary, before.monetary);
+    }
+
+    #[test]
+    fn transparent_authorization_replay_is_rejected_within_block() {
+        let mut chain = HybridChainState::new(1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
+        chain
+            .ledger
+            .set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
+        chain.ledger.set_balance(bob, 0);
+
+        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: transfer.digest(),
+            amount_atomic: transfer.amount_atomic,
+            occupancy_ppm: OCCUPANCY_SCALE,
+        };
+        let tx = HybridTx::Transparent {
+            tx: transfer,
+            nonce: solve_micro_pow(&challenge),
+            challenge,
+        };
+        let genesis_seed = [0xB1; 32];
+        let header = mined_header(&genesis_seed, 0, [0; 32], 1_700_000_000);
+
+        let result = chain.apply_hybrid_block(
+            None,
+            &header,
+            &MockRandomXHasher,
+            &genesis_seed,
+            &[tx.clone(), tx],
+            &[],
+            "miner",
+            crate::chain_engine::compute_objective_occupancy_ppm(2),
+        );
+
+        assert!(matches!(
+            result,
+            Err(HybridChainError::ReplayTransparentAuthorization(_))
+        ));
+        assert!(chain.consumed_transparent_authorizations.is_empty());
+        assert_eq!(chain.ledger.balance_of(&alice), 10 * ATOMIC_UNITS_PER_SUL);
+    }
+
+    #[test]
+    fn transparent_authorization_replay_is_rejected_in_next_block() {
+        let mut chain = HybridChainState::new(1_000, 125);
+        let alice = test_account(1);
+        let bob = test_account(2);
+        chain
+            .ledger
+            .set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
+        chain.ledger.set_balance(bob, 0);
+
+        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let genesis_seed = [0xB2; 32];
+        let first_challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: transfer.digest(),
+            amount_atomic: transfer.amount_atomic,
+            occupancy_ppm: OCCUPANCY_SCALE,
+        };
+        let first_tx = HybridTx::Transparent {
+            tx: transfer.clone(),
+            nonce: solve_micro_pow(&first_challenge),
+            challenge: first_challenge,
+        };
+        let first_header = mined_header(&genesis_seed, 0, [0; 32], 1_700_000_000);
+        chain
+            .apply_hybrid_block(
+                None,
+                &first_header,
+                &MockRandomXHasher,
+                &genesis_seed,
+                &[first_tx],
+                &[],
+                "miner",
+                crate::chain_engine::compute_objective_occupancy_ppm(1),
+            )
+            .unwrap();
+        let state_after_first = chain.clone();
+
+        let parent_hash = first_header.structural_digest();
+        let replay_challenge = AntiSpamChallenge {
+            prev_block_hash: parent_hash,
+            tx_digest: transfer.digest(),
+            amount_atomic: transfer.amount_atomic,
+            occupancy_ppm: OCCUPANCY_SCALE,
+        };
+        let replay_tx = HybridTx::Transparent {
+            tx: transfer,
+            nonce: solve_micro_pow(&replay_challenge),
+            challenge: replay_challenge,
+        };
+        let second_header = mined_header(&genesis_seed, 1, parent_hash, 1_700_000_120);
+        let result = chain.apply_hybrid_block(
+            Some(&first_header),
+            &second_header,
+            &MockRandomXHasher,
+            &genesis_seed,
+            &[replay_tx],
+            &[],
+            "miner",
+            crate::chain_engine::compute_objective_occupancy_ppm(1),
+        );
+
+        assert!(matches!(
+            result,
+            Err(HybridChainError::ReplayTransparentAuthorization(_))
+        ));
+        assert_eq!(chain.ledger.balances, state_after_first.ledger.balances);
+        assert_eq!(
+            chain.consumed_transparent_authorizations,
+            state_after_first.consumed_transparent_authorizations
+        );
+    }
+
+    fn mined_header(
+        genesis_seed: &Hash256,
+        height: u64,
+        prev_block_hash: Hash256,
+        timestamp: u64,
+    ) -> BlockHeader {
+        let mut header = BlockHeader {
+            version: 1,
+            height,
+            prev_block_hash,
+            merkle_root: [0; 32],
+            timestamp,
+            difficulty_target: [0xFF; 32],
+            nonce: 0,
+        };
+        while header.verify_pow(&MockRandomXHasher, genesis_seed).is_err() {
+            header.nonce = header.nonce.wrapping_add(1);
+        }
+        header
     }
 }

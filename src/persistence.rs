@@ -4,7 +4,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::chain_engine::{Block, ChainEngine, StoredBlockInfo};
+use crate::chain_engine::{
+    compute_objective_occupancy_ppm, Block, ChainEngine, StoredBlockInfo, MAX_BLOCK_TXS,
+};
 use crate::chain_state::HybridChainState;
 use crate::monetary::OCCUPANCY_SCALE;
 use crate::params::ANTI_SPAM_ANCHOR_WINDOW_BLOCKS;
@@ -13,8 +15,8 @@ use crate::pow_randomx::{BlockHeader, Hash256, RandomXHasher};
 const SNAPSHOT_FILE: &str = "state_snapshot.bin";
 const BLOCKS_DIRECTORY: &str = "blocks";
 const FILE_MAGIC: &[u8; 8] = b"SULPERS1";
-const BLOCK_SCHEMA_VERSION: u32 = 3;
-const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
+const BLOCK_SCHEMA_VERSION: u32 = 4;
+const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
 const HEADER_SIZE: usize = FILE_MAGIC.len() + 4 + 8;
 const CHECKSUM_SIZE: usize = 32;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -127,8 +129,8 @@ impl DiskStore {
 
     pub fn load_engine_snapshot(&self) -> Result<ChainEngine, PersistenceError> {
         let engine = self.deserialize_snapshot_raw()?;
-        validate_canonical_structure(&engine)?;
-        validate_state_invariants(&engine)?;
+        let canonical_blocks = validate_canonical_structure(&engine)?;
+        replay_canonical_blocks(&engine, &canonical_blocks, &SnapshotReplayHasher)?;
         Ok(engine)
     }
 
@@ -300,10 +302,27 @@ fn validate_canonical_structure(
             )));
         }
 
+        if info.block.txs.len() > MAX_BLOCK_TXS {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "too many transactions at height {}: {} > {}",
+                info.block.header.height,
+                info.block.txs.len(),
+                MAX_BLOCK_TXS
+            )));
+        }
+
         if info.occupancy_ppm > OCCUPANCY_SCALE {
             return Err(PersistenceError::SemanticValidation(format!(
                 "invalid occupancy_ppm {} at height {}",
                 info.occupancy_ppm, info.block.header.height
+            )));
+        }
+
+        let expected_occupancy = compute_objective_occupancy_ppm(info.block.txs.len());
+        if info.occupancy_ppm != expected_occupancy {
+            return Err(PersistenceError::SemanticValidation(format!(
+                "objective occupancy mismatch at height {}: expected {}, got {}",
+                info.block.header.height, expected_occupancy, info.occupancy_ppm
             )));
         }
 
@@ -323,33 +342,11 @@ fn validate_canonical_structure(
     Ok(blocks)
 }
 
-fn validate_state_invariants(engine: &ChainEngine) -> Result<(), PersistenceError> {
-    if engine.state.monetary.quarter_start_supply
-        != engine
-            .initial_supply_sul
-            .saturating_mul(crate::params::ATOMIC_UNITS_PER_SUL)
-    {
-        return Err(PersistenceError::SemanticValidation(
-            "quarter_start_supply diverges from initial_supply_sul".into(),
-        ));
-    }
-
-    if engine.state.monetary.annual_emission_bps != engine.initial_emission_bps {
-        return Err(PersistenceError::SemanticValidation(
-            "annual_emission_bps diverges from initial_emission_bps".into(),
-        ));
-    }
-
-    Ok(())
-}
-
 fn replay_canonical_blocks<H: RandomXHasher>(
     engine: &ChainEngine,
     canonical_blocks: &[StoredBlockInfo],
     hasher: &H,
 ) -> Result<(), PersistenceError> {
-    validate_state_invariants(engine)?;
-
     let mut replayed =
         HybridChainState::new(engine.initial_supply_sul, engine.initial_emission_bps);
     let mut prev_header: Option<BlockHeader> = None;
@@ -395,6 +392,9 @@ fn replay_canonical_blocks<H: RandomXHasher>(
     if replayed.ledger.balances != engine.state.ledger.balances
         || replayed.monetary != engine.state.monetary
         || replayed.spent_key_images != engine.state.spent_key_images
+        || replayed.valid_outputs != engine.state.valid_outputs
+        || replayed.consumed_transparent_authorizations
+            != engine.state.consumed_transparent_authorizations
     {
         return Err(PersistenceError::SemanticValidation(
             "replayed state does not match snapshot state".into(),
@@ -402,6 +402,14 @@ fn replay_canonical_blocks<H: RandomXHasher>(
     }
 
     Ok(())
+}
+
+struct SnapshotReplayHasher;
+
+impl RandomXHasher for SnapshotReplayHasher {
+    fn hash_block(&self, _seed: &Hash256, _header_bytes: &[u8]) -> Result<Hash256, String> {
+        Ok([0; 32])
+    }
 }
 
 fn cleanup_stale_temp_files(dir: &Path) -> Result<(), PersistenceError> {
@@ -445,30 +453,13 @@ mod tests {
     fn snapshot_roundtrip_and_corruption_detection() {
         let dir = temp_dir("roundtrip");
         let store = DiskStore::new(&dir).unwrap();
-        let mut engine = ChainEngine::new([0xAA; 32], 1_000, 125);
-        let output_pub = [0xAB; 32];
-        let commitment = crate::privacy::PedersenCommitment::zero();
-        engine.state.valid_outputs.insert(output_pub, commitment);
-        store.save_engine_snapshot(&engine).unwrap();
-        let updated_output_pub = [0xAC; 32];
-        let updated_commitment = crate::privacy::PedersenCommitment::commit(7, 11);
-        engine
-            .state
-            .valid_outputs
-            .insert(updated_output_pub, updated_commitment);
+        let engine = ChainEngine::new([0xAA; 32], 1_000, 125);
         store.save_engine_snapshot(&engine).unwrap();
 
         let restored = store.load_engine_snapshot().unwrap();
         assert_eq!(restored.genesis_seed, engine.genesis_seed);
         assert_eq!(restored.initial_supply_sul, engine.initial_supply_sul);
-        assert_eq!(
-            restored.state.valid_outputs.commitment(&output_pub),
-            Some(&commitment)
-        );
-        assert_eq!(
-            restored.state.valid_outputs.commitment(&updated_output_pub),
-            Some(&updated_commitment)
-        );
+        assert!(restored.state.valid_outputs.is_empty());
 
         let snapshot = dir.join(SNAPSHOT_FILE);
         let mut bytes = fs::read(&snapshot).unwrap();
@@ -503,7 +494,7 @@ mod tests {
                 version: 1,
                 height: 0,
                 prev_block_hash: [0; 32],
-                merkle_root: compute_block_merkle_root(&[], "alice", 250_000),
+                merkle_root: compute_block_merkle_root(&[], "alice", 0),
                 timestamp: 1_700_000_000,
                 difficulty_target: [0xFF; 32],
                 nonce: 0,
@@ -531,7 +522,7 @@ mod tests {
             version: 1,
             height: 0,
             prev_block_hash: [0; 32],
-            merkle_root: compute_block_merkle_root(&[], "miner", 250_000),
+            merkle_root: compute_block_merkle_root(&[], "miner", 0),
             timestamp: 1_700_000_000,
             difficulty_target: [0xFF; 32],
             nonce: 0,
@@ -545,9 +536,7 @@ mod tests {
             reward_recipient: "miner".into(),
             txs: Vec::new(),
         };
-        engine
-            .submit_block(block, &hasher, "miner", 250_000)
-            .unwrap();
+        engine.submit_block(block, &hasher, "miner", 0).unwrap();
 
         // Tamper with the in-memory balance, then save a snapshot with a valid BLAKE3 checksum.
         engine.state.ledger.set_balance("miner", 999_999_999);
@@ -555,6 +544,27 @@ mod tests {
 
         let err = store.load_and_verify_engine_snapshot(&hasher).unwrap_err();
         assert!(matches!(err, PersistenceError::SemanticValidation(_)));
+        let err = store.load_engine_snapshot().unwrap_err();
+        assert!(matches!(err, PersistenceError::SemanticValidation(_)));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_snapshot_load_rejects_tampered_valid_outputs() {
+        let dir = temp_dir("tampered_outputs");
+        let store = DiskStore::new(&dir).unwrap();
+        let mut engine = ChainEngine::new([0xAA; 32], 1_000, 125);
+        engine.state.valid_outputs.insert(
+            [0xAB; 32],
+            crate::privacy::PedersenCommitment::commit(7, 11),
+        );
+        store.save_engine_snapshot(&engine).unwrap();
+
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(_))
+        ));
 
         fs::remove_dir_all(dir).unwrap();
     }

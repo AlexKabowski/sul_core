@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::antispam::{solve_micro_pow, AntiSpamChallenge};
 use crate::chain_engine::{
-    compute_block_merkle_root, Block, ChainEngine, ChainEngineError, MAX_BLOCK_TXS,
+    compute_block_merkle_root, compute_objective_occupancy_ppm, Block, ChainEngine,
+    ChainEngineError, MAX_BLOCK_TXS,
 };
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridTx};
 use crate::ledger::{account_id_from_secret, parse_signing_key, TransferTx};
@@ -160,6 +161,12 @@ impl<'a> NodeRpc<'a> {
                     ChainEngineError::InvalidTransparentAuthorization,
                 ));
             }
+            if self.engine.is_transparent_authorization_consumed(tx) {
+                let id = tx.authorization_id(&self.engine.genesis_seed);
+                return Err(RpcError::Chain(ChainEngineError::Chain(
+                    HybridChainError::ReplayTransparentAuthorization(id),
+                )));
+            }
         }
         if let HybridTx::Confidential {
             tx: confidential_tx,
@@ -241,6 +248,15 @@ impl<'a> NodeRpc<'a> {
         let reward_recipient = miner_id.to_string();
         let previous_mempool = self.engine.mempool.clone();
         let txs = self.engine.mempool.drain_for_block(MAX_BLOCK_TXS);
+        let objective_occupancy = compute_objective_occupancy_ppm(txs.len());
+        if occupancy_ppm != objective_occupancy {
+            self.engine.mempool = previous_mempool;
+            return Err(ChainEngineError::OccupancyMismatch {
+                expected: objective_occupancy,
+                actual: occupancy_ppm,
+            }
+            .into());
+        }
         let mut header = BlockHeader {
             version: 1,
             height,
@@ -441,7 +457,14 @@ pub fn run_cli_args<H: RandomXHasher>(
                     RpcError::InvalidArgument("missing required option --amount-dnk".into())
                 })?;
             let amount_atomic = parse_dnk_amount(amount_value)?;
-            let occupancy_ppm = optional_u128(&options, "occupancy-ppm", DEFAULT_OCCUPANCY_PPM)?;
+            let default_occupancy = compute_objective_occupancy_ppm(
+                rpc.engine
+                    .mempool
+                    .len()
+                    .saturating_add(1)
+                    .min(MAX_BLOCK_TXS),
+            );
+            let occupancy_ppm = optional_u128(&options, "occupancy-ppm", default_occupancy)?;
             if occupancy_ppm > OCCUPANCY_SCALE {
                 return Err(RpcError::InvalidArgument(format!(
                     "occupancy must be at most {OCCUPANCY_SCALE} ppm"
@@ -486,7 +509,9 @@ pub fn run_cli_args<H: RandomXHasher>(
                 ],
             )?;
             let miner = cli_ledger_account(required_option(&options, "miner")?)?;
-            let occupancy_ppm = optional_u128(&options, "occupancy-ppm", DEFAULT_OCCUPANCY_PPM)?;
+            let default_occupancy =
+                compute_objective_occupancy_ppm(rpc.engine.mempool.len().min(MAX_BLOCK_TXS));
+            let occupancy_ppm = optional_u128(&options, "occupancy-ppm", default_occupancy)?;
             let target = match options.get("target") {
                 Some(value) => parse_hash(value)?,
                 None => rpc
@@ -1409,7 +1434,7 @@ mod tests {
                 "miner_1",
                 1_700_000_000,
                 MAX_DIFFICULTY_TARGET,
-                DEFAULT_OCCUPANCY_PPM,
+                compute_objective_occupancy_ppm(1),
                 &hasher,
             )
             .unwrap();
@@ -1457,7 +1482,7 @@ mod tests {
             "miner_1",
             1_700_000_000,
             [0; 32],
-            DEFAULT_OCCUPANCY_PPM,
+            compute_objective_occupancy_ppm(1),
             1,
         );
         assert!(matches!(result, Err(RpcError::MiningFailed(_))));

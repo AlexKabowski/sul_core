@@ -218,7 +218,7 @@ pub struct PedersenCommitment {
     pub point: Key32,
 }
 
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ValidOutputSet {
     outputs: HashMap<Key32, PedersenCommitment>,
 }

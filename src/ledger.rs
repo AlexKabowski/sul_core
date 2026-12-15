@@ -63,6 +63,16 @@ impl TransferTx {
         *hasher.finalize().as_bytes()
     }
 
+    pub fn authorization_id(&self, chain_id: &[u8; 32]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"SUL_TRANSPARENT_AUTHORIZATION_V1");
+        hasher.update(chain_id);
+        hasher.update(&self.digest());
+        hasher.update(&self.signature.nonce);
+        hasher.update(&self.signature.response);
+        *hasher.finalize().as_bytes()
+    }
+
     pub fn verify_authorization(&self) -> bool {
         let Some(public_key) = parse_account_id(&self.from) else {
             return false;

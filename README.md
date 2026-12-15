@@ -98,6 +98,11 @@ not submit to a separately running daemon through this read-only local RPC.
 To run a node without the local service, use `--rpc-enabled false`; without
 credentials and without this explicit opt-out, daemon startup fails.
 
+Block occupancy is consensus-derived from the number of included transactions
+relative to the protocol transaction limit. Miners may omit `--occupancy-ppm`;
+when supplied, it must equal that objective value. Transaction challenges may
+use a conservative occupancy estimate, but cannot understate block occupancy.
+
 New wallet addresses use versioned `dnk2` transparent and `dnks2` stealth
 formats. They encode protocol-compatible public keys; transparent account IDs
 are the hexadecimal key following `dnk2`. Legacy `dnk1` and `dnks1` wallet
