@@ -67,6 +67,45 @@ cargo build --release
 cargo test
 ```
 
+### Live pending transactions
+
+The wallet's pending view is separate from the confirmed ledger balance. It lists
+every transaction in the daemon's current mempool. Transparent discounts are
+estimates only when a reference occupancy is supplied; confidential discounts
+come from the transaction. Confidential output amounts remain hidden. A
+confidential transaction without a recognized output is not necessarily
+unrelated: outgoing confidential spends are not detected by this scan.
+
+The `run` daemon enables its local RPC by default and requires externally
+provisioned TLS credentials. Use DER-encoded certificates and PKCS#8 DER private
+keys: the server certificate must be valid for `localhost`, and the client and
+server certificates must permit their respective TLS authentication roles.
+Provide CA certificates that directly validate the respective peer certificate.
+Protect private-key files using operating-system access controls.
+
+```text
+sul-node run --peer-id node1 --rpc-cert server.der --rpc-key server-key.der --rpc-client-ca client-ca.der
+sul-node pending --alias DNK-XXXXXX-D --wallet-dir PATH --rpc-cert client.der --rpc-key client-key.der --rpc-server-ca server-ca.der --occupancy-ppm 500000
+```
+
+Both use `127.0.0.1:18444` by default; `--rpc-addr` accepts only a loopback
+address. Omit `--occupancy-ppm` to leave transparent discounts unknown. The
+wallet and its secret keys remain on the CLI side; the authenticated daemon
+returns a bounded snapshot of its in-memory mempool, not a disk snapshot.
+Connection, authentication and size-limit failures are reported explicitly.
+The existing `send` command operates on its own persisted node state; it does
+not submit to a separately running daemon through this read-only local RPC.
+To run a node without the local service, use `--rpc-enabled false`; without
+credentials and without this explicit opt-out, daemon startup fails.
+
+New wallet addresses use versioned `dnk2` transparent and `dnks2` stealth
+formats. They encode protocol-compatible public keys; transparent account IDs
+are the hexadecimal key following `dnk2`. Legacy `dnk1` and `dnks1` wallet
+records remain readable and are not rewritten as new addresses. Their old hash
+payloads do not provide recoverable signing or stealth public keys. Confidential
+scanning continues to recognize outputs addressed to the legacy seed-derived
+stealth keys as well as new indexed stealth addresses.
+
 ---
 
 ## License

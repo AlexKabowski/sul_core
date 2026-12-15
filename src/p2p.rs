@@ -664,6 +664,18 @@ impl TcpPeerTransport {
         }
         Ok(flushed)
     }
+
+    pub fn active_crypto_suite(&self) -> CryptoSuite {
+        CryptoSuite::Blake3V1
+    }
+
+    pub fn rate_limited_drops(&self) -> usize {
+        self.rate_limited_drops
+    }
+
+    pub fn backpressure_drops(&self) -> usize {
+        self.backpressure_drops
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,6 +703,7 @@ pub enum P2pMessage {
         peer_id: PeerId,
         tls_fingerprint: Hash32,
         auth_proof: Hash32,
+        crypto_suite: u16,
     },
     Status {
         tip_height: u64,
@@ -872,6 +885,10 @@ impl P2pNode {
         self.peers.iter().count()
     }
 
+    pub fn active_crypto_suite(&self) -> CryptoSuite {
+        CryptoSuite::Blake3V1
+    }
+
     pub fn prepare_header_request(
         &self,
         peer_id: &str,
@@ -905,13 +922,15 @@ impl P2pNode {
             genesis_hash: self.genesis_hash,
             peer_id: self.peer_id.clone(),
             tls_fingerprint: self.tls_fingerprint,
-            auth_proof: compute_hello_proof(
+            auth_proof: compute_hello_proof_with_suite(
+                self.active_crypto_suite(),
                 &self.peer_auth_key,
                 &self.network_id,
                 &self.genesis_hash,
                 &self.peer_id,
                 &self.tls_fingerprint,
             ),
+            crypto_suite: self.active_crypto_suite().as_code(),
         }
     }
 
@@ -957,6 +976,7 @@ impl P2pNode {
                 peer_id,
                 tls_fingerprint,
                 auth_proof,
+                crypto_suite,
             } => {
                 if network_id != self.network_id {
                     return Err(P2pError::NetworkMismatch);
@@ -967,7 +987,11 @@ impl P2pNode {
                 if peer_id != from || peer_id.is_empty() || peer_id == self.peer_id {
                     return Err(P2pError::PeerIdentityMismatch);
                 }
-                if !verify_hello_proof(
+                let Some(crypto_suite) = CryptoSuite::from_code(crypto_suite) else {
+                    return Err(P2pError::PeerIdentityMismatch);
+                };
+                if !verify_hello_proof_with_suite(
+                    crypto_suite,
                     &self.peer_auth_key,
                     &network_id,
                     &genesis_hash,
@@ -1687,47 +1711,6 @@ pub fn certificate_fingerprint(cert_der: &[u8]) -> Hash32 {
     *blake3::hash(cert_der).as_bytes()
 }
 
-/// Computes a keyed handshake proof binding `peer_id`, `network_id`, `genesis_hash`,
-/// and the node's TLS certificate `fingerprint`.
-///
-/// A pre-shared fingerprint pins the TLS channel, and this proof binds the identity to it.
-/// The default auth key is only for compatibility; production peers should configure a secret
-/// with `with_peer_auth_key`. Open discovery without prior fingerprints needs persistent TOFU
-/// pinning, key-rotation records, and revocation/quarantine.
-pub fn compute_hello_proof(
-    secret_key: &[u8; 32],
-    network_id: &Hash256,
-    genesis_hash: &Hash256,
-    peer_id: &str,
-    tls_fingerprint: &Hash32,
-) -> Hash32 {
-    let mut hasher = blake3::Hasher::new_keyed(secret_key);
-    hasher.update(b"SUL_P2P_TLS_HELLO_AUTH_V1");
-    hasher.update(network_id);
-    hasher.update(genesis_hash);
-    hasher.update(tls_fingerprint);
-    hasher.update(&(peer_id.len() as u64).to_le_bytes());
-    hasher.update(peer_id.as_bytes());
-    *hasher.finalize().as_bytes()
-}
-
-pub fn verify_hello_proof(
-    secret_key: &[u8; 32],
-    network_id: &Hash256,
-    genesis_hash: &Hash256,
-    peer_id: &str,
-    tls_fingerprint: &Hash32,
-    proof: &Hash32,
-) -> bool {
-    compute_hello_proof(
-        secret_key,
-        network_id,
-        genesis_hash,
-        peer_id,
-        tls_fingerprint,
-    ) == *proof
-}
-
 #[derive(Debug)]
 struct FingerprintVerifier {
     expected_fingerprint: Option<Hash32>,
@@ -1918,6 +1901,125 @@ impl NodeTlsIdentity {
     }
 }
 
+pub const CRYPTO_SUITE_V1_BLAKE3: u16 = 1;
+const DOMAIN_HELLO_AUTH_V1: &[u8] = b"SUL_P2P_HELLO_AUTH_SUITE1_V1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u16)]
+pub enum CryptoSuite {
+    Blake3V1 = CRYPTO_SUITE_V1_BLAKE3,
+}
+
+impl CryptoSuite {
+    pub fn from_code(code: u16) -> Option<Self> {
+        match code {
+            CRYPTO_SUITE_V1_BLAKE3 => Some(Self::Blake3V1),
+            _ => None,
+        }
+    }
+
+    pub const fn as_code(self) -> u16 {
+        self as u16
+    }
+
+    pub fn hash_bytes(self, data: &[u8]) -> Hash32 {
+        match self {
+            Self::Blake3V1 => *blake3::hash(data).as_bytes(),
+        }
+    }
+
+    pub fn keyed_mac(self, key: &[u8; 32], domain: &[u8], parts: &[&[u8]]) -> Hash32 {
+        match self {
+            Self::Blake3V1 => {
+                let mut hasher = blake3::Hasher::new_keyed(key);
+                hasher.update(&(domain.len() as u64).to_le_bytes());
+                hasher.update(domain);
+                for part in parts {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part);
+                }
+                *hasher.finalize().as_bytes()
+            }
+        }
+    }
+}
+
+pub fn compute_hello_proof_with_suite(
+    suite: CryptoSuite,
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+) -> Hash32 {
+    suite.keyed_mac(
+        secret_key,
+        DOMAIN_HELLO_AUTH_V1,
+        &[
+            &suite.as_code().to_le_bytes(),
+            network_id.as_slice(),
+            genesis_hash.as_slice(),
+            tls_fingerprint.as_slice(),
+            peer_id.as_bytes(),
+        ],
+    )
+}
+
+pub fn compute_hello_proof(
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+) -> Hash32 {
+    compute_hello_proof_with_suite(
+        CryptoSuite::Blake3V1,
+        secret_key,
+        network_id,
+        genesis_hash,
+        peer_id,
+        tls_fingerprint,
+    )
+}
+
+pub fn verify_hello_proof_with_suite(
+    suite: CryptoSuite,
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+    proof: &Hash32,
+) -> bool {
+    compute_hello_proof_with_suite(
+        suite,
+        secret_key,
+        network_id,
+        genesis_hash,
+        peer_id,
+        tls_fingerprint,
+    ) == *proof
+}
+
+pub fn verify_hello_proof(
+    secret_key: &[u8; 32],
+    network_id: &Hash256,
+    genesis_hash: &Hash256,
+    peer_id: &str,
+    tls_fingerprint: &Hash32,
+    proof: &Hash32,
+) -> bool {
+    verify_hello_proof_with_suite(
+        CryptoSuite::Blake3V1,
+        secret_key,
+        network_id,
+        genesis_hash,
+        peer_id,
+        tls_fingerprint,
+        proof,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1981,13 +2083,15 @@ mod tests {
             genesis_hash,
             peer_id: peer_id.to_string(),
             tls_fingerprint,
-            auth_proof: compute_hello_proof(
+            auth_proof: compute_hello_proof_with_suite(
+                CryptoSuite::Blake3V1,
                 &network_id,
                 &network_id,
                 &genesis_hash,
                 peer_id,
                 &tls_fingerprint,
             ),
+            crypto_suite: CryptoSuite::Blake3V1.as_code(),
         }
     }
 
@@ -3286,13 +3390,15 @@ mod tests {
                         genesis_hash: [2; 32],
                         peer_id: peer_label.clone(),
                         tls_fingerprint: client.tls_identity.fingerprint,
-                        auth_proof: compute_hello_proof(
+                        auth_proof: compute_hello_proof_with_suite(
+                            CryptoSuite::Blake3V1,
                             &[1; 32],
                             &[1; 32],
                             &[2; 32],
                             &peer_label,
                             &client.tls_identity.fingerprint,
                         ),
+                        crypto_suite: CryptoSuite::Blake3V1.as_code(),
                     },
                 )
                 .unwrap();

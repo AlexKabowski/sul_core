@@ -1,15 +1,24 @@
 use blake3::Hasher;
-use std::collections::HashMap;
+use curve25519_dalek::ristretto::CompressedRistretto;
+use curve25519_dalek::scalar::Scalar;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::chain_engine::{hybrid_tx_digest, hybrid_tx_nonce, ChainEngine};
+use crate::chain_state::HybridTx;
+use crate::ledger::account_id_from_secret;
+use crate::monetary::MonetaryState;
+use crate::params::ATOMIC_UNITS_PER_DNK;
+use crate::privacy::{StealthAddress, StealthWalletKeys};
+
 pub type KeyBytes32 = [u8; 32];
 pub const WALLET_FILE_NAME: &str = "wallet_store.json";
 pub const ALIAS_PREFIX: &str = "DNK";
-pub const WALLET_STORE_VERSION: u32 = 2;
+pub const WALLET_STORE_VERSION: u32 = 3;
 
 static WALLET_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -19,6 +28,7 @@ pub enum WalletError {
     InvalidAlias(String),
     UnknownAlias(String),
     Parse(String),
+    AddressIndexExhausted,
 }
 
 impl fmt::Display for WalletError {
@@ -28,6 +38,7 @@ impl fmt::Display for WalletError {
             Self::InvalidAlias(msg) => write!(f, "invalid alias: {msg}"),
             Self::UnknownAlias(alias) => write!(f, "unknown alias: {alias}"),
             Self::Parse(msg) => write!(f, "wallet parse error: {msg}"),
+            Self::AddressIndexExhausted => write!(f, "wallet address index exhausted"),
         }
     }
 }
@@ -132,6 +143,65 @@ impl CryptographicKeyMaterial {
         }
     }
 
+    fn indexed_seed(&self, domain: &[u8], index: u32) -> KeyBytes32 {
+        let mut hasher = Hasher::new();
+        hasher.update(domain);
+        hasher.update(&self.master_seed);
+        hasher.update(&index.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn transparent_signing_key(&self, index: u32) -> KeyBytes32 {
+        let mut counter = 0u64;
+        loop {
+            let mut hasher = Hasher::new();
+            hasher.update(b"DNK_TRANSPARENT_SIGNING_KEY_V2");
+            hasher.update(&self.master_seed);
+            hasher.update(&index.to_le_bytes());
+            hasher.update(&counter.to_le_bytes());
+            let mut wide = [0; 64];
+            hasher.finalize_xof().fill(&mut wide);
+            let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+            if scalar != Scalar::ZERO {
+                return scalar.to_bytes();
+            }
+            counter = counter
+                .checked_add(1)
+                .expect("signing key derivation exhausted");
+        }
+    }
+
+    pub fn stealth_keys(&self, index: u32) -> StealthWalletKeys {
+        StealthWalletKeys::from_seed(&self.indexed_seed(b"DNK_STEALTH_SEED_V2", index))
+    }
+
+    pub fn derive_protocol_address(&self, index: u32, kind: AddressKind) -> DerivedAddress {
+        let (address, payload_digest) = match kind {
+            AddressKind::Standard => {
+                let id = account_id_from_secret(&self.transparent_signing_key(index))
+                    .expect("derived signing key is valid");
+                let mut digest = [0; 32];
+                digest.copy_from_slice(&decode_hex_bytes(&id).expect("account ID is hex"));
+                (format!("dnk2{id}"), digest)
+            }
+            AddressKind::Stealth => {
+                let public = self.stealth_keys(index).public_address();
+                let address = format!(
+                    "dnks2{}{}",
+                    bytes_to_lower_hex(&public.scan_pub),
+                    bytes_to_lower_hex(&public.spend_pub)
+                );
+                (address, public.spend_pub)
+            }
+        };
+        DerivedAddress {
+            kind,
+            index,
+            address,
+            payload_digest,
+        }
+    }
+
     pub fn owns_derived_address(
         &self,
         candidate: &str,
@@ -139,9 +209,13 @@ impl CryptographicKeyMaterial {
     ) -> Option<DerivedAddress> {
         for idx in 0..max_index_exclusive {
             for kind in [AddressKind::Standard, AddressKind::Stealth] {
-                let derived = self.derive_address(idx, kind);
-                if derived.address == candidate {
-                    return Some(derived);
+                for derived in [
+                    self.derive_address(idx, kind),
+                    self.derive_protocol_address(idx, kind),
+                ] {
+                    if derived.address == candidate {
+                        return Some(derived);
+                    }
                 }
             }
         }
@@ -151,27 +225,71 @@ impl CryptographicKeyMaterial {
 
 pub fn validate_dnk_address_format(addr: &str) -> Result<AddressKind, WalletError> {
     let trimmed = addr.trim();
-    let (kind, rest) = if let Some(r) = trimmed.strip_prefix("dnks1") {
-        (AddressKind::Stealth, r)
+    let (kind, rest, expected_len) = if let Some(r) = trimmed.strip_prefix("dnks2") {
+        (AddressKind::Stealth, r, 128)
+    } else if let Some(r) = trimmed.strip_prefix("dnk2") {
+        (AddressKind::Standard, r, 64)
+    } else if let Some(r) = trimmed.strip_prefix("dnks1") {
+        (AddressKind::Stealth, r, 64)
     } else if let Some(r) = trimmed.strip_prefix("dnk1") {
-        (AddressKind::Standard, r)
+        (AddressKind::Standard, r, 64)
     } else {
         return Err(WalletError::Parse(
-            "address must start with 'dnk1' or 'dnks1'".into(),
+            "address must start with 'dnk1', 'dnks1', 'dnk2' or 'dnks2'".into(),
         ));
     };
 
-    if rest.len() != 64
+    if rest.len() != expected_len
         || !rest
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     {
         return Err(WalletError::Parse(
-            "address payload must be 64 lowercase hexadecimal characters".into(),
+            "address payload has invalid length or is not lowercase hexadecimal".into(),
         ));
     }
 
+    if trimmed.starts_with("dnk2") || trimmed.starts_with("dnks2") {
+        let bytes = decode_hex_bytes(rest)?;
+        for chunk in bytes.chunks(32) {
+            let mut point = [0; 32];
+            point.copy_from_slice(chunk);
+            let point = CompressedRistretto(point)
+                .decompress()
+                .ok_or_else(|| WalletError::Parse("invalid address public key".into()))?;
+            if point == Default::default() {
+                return Err(WalletError::Parse("identity address public key".into()));
+            }
+        }
+    }
     Ok(kind)
+}
+
+pub fn transparent_account_id(address: &str) -> Result<&str, WalletError> {
+    if validate_dnk_address_format(address)? != AddressKind::Standard {
+        return Err(WalletError::Parse("expected transparent address".into()));
+    }
+    address
+        .strip_prefix("dnk2")
+        .ok_or_else(|| WalletError::Parse("legacy address has no signing key".into()))
+}
+
+pub fn parse_stealth_address(address: &str) -> Result<StealthAddress, WalletError> {
+    if validate_dnk_address_format(address)? != AddressKind::Stealth {
+        return Err(WalletError::Parse("expected stealth address".into()));
+    }
+    let payload = address
+        .strip_prefix("dnks2")
+        .ok_or_else(|| WalletError::Parse("legacy stealth address has no public keys".into()))?;
+    let bytes = decode_hex_bytes(payload)?;
+    let mut scan_pub = [0; 32];
+    let mut spend_pub = [0; 32];
+    scan_pub.copy_from_slice(&bytes[..32]);
+    spend_pub.copy_from_slice(&bytes[32..]);
+    Ok(StealthAddress {
+        scan_pub,
+        spend_pub,
+    })
 }
 
 fn domain_hash_32(domain: &[u8], data: &[u8]) -> KeyBytes32 {
@@ -216,6 +334,7 @@ pub struct ReceiveAddress {
     pub address: String,
     pub label: Option<String>,
     pub confidential_stealth: bool,
+    pub derivation_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,13 +493,14 @@ impl WalletStore {
         let alias = format_alias(payload_hex6)?;
         let key_material = CryptographicKeyMaterial::from_seed_material(seed_tag.as_bytes());
         let primary_address = key_material
-            .derive_address(0, AddressKind::Standard)
+            .derive_protocol_address(0, AddressKind::Standard)
             .address;
         let initial_recv = ReceiveAddress {
             index: 0,
             address: primary_address.clone(),
             label: Some("Principal".into()),
             confidential_stealth: false,
+            derivation_version: 2,
         };
         self.alias_directory
             .insert(alias.clone(), primary_address.clone());
@@ -411,18 +531,22 @@ impl WalletStore {
             .ok_or_else(|| WalletError::UnknownAlias(valid_alias.clone()))?;
 
         let idx = acc.next_index;
-        acc.next_index = acc.next_index.saturating_add(1);
+        acc.next_index = acc
+            .next_index
+            .checked_add(1)
+            .ok_or(WalletError::AddressIndexExhausted)?;
         let kind = if confidential_stealth {
             AddressKind::Stealth
         } else {
             AddressKind::Standard
         };
-        let addr = acc.key_material.derive_address(idx, kind).address;
+        let addr = acc.key_material.derive_protocol_address(idx, kind).address;
         let entry = ReceiveAddress {
             index: idx,
             address: addr,
             label,
             confidential_stealth,
+            derivation_version: 2,
         };
         acc.receive_addresses.push(entry.clone());
         Ok(entry)
@@ -473,12 +597,13 @@ impl WalletStore {
             ));
             for recv in &acc.receive_addresses {
                 serialized.push_str(&format!(
-                    "recv|{}|{}|{}|{}|{}\n",
+                    "recv|{}|{}|{}|{}|{}|{}\n",
                     acc.alias,
                     recv.index,
                     recv.confidential_stealth,
                     recv.address,
-                    encode_label_field(recv.label.as_deref())
+                    encode_label_field(recv.label.as_deref()),
+                    recv.derivation_version
                 ));
             }
         }
@@ -496,7 +621,7 @@ impl WalletStore {
         let content = fs::read_to_string(&path).map_err(|e| WalletError::Io(e.to_string()))?;
         let mut store = WalletStore::new();
         let mut acc_index_by_alias: HashMap<String, usize> = HashMap::new();
-        let mut file_version: u32 = 1;
+        let mut file_version: u32;
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -564,12 +689,15 @@ impl WalletStore {
                         .parse::<bool>()
                         .map_err(|e| WalletError::Parse(e.to_string()))?;
                     if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
-                        store.accounts[a_idx].receive_addresses.push(ReceiveAddress {
-                            index,
-                            address: (*addr).to_string(),
-                            label: None,
-                            confidential_stealth,
-                        });
+                        store.accounts[a_idx]
+                            .receive_addresses
+                            .push(ReceiveAddress {
+                                index,
+                                address: (*addr).to_string(),
+                                label: None,
+                                confidential_stealth,
+                                derivation_version: 1,
+                            });
                     }
                 }
                 ["recv", alias, r_idx, stealth_str, addr, label_hex] => {
@@ -581,12 +709,43 @@ impl WalletStore {
                         .map_err(|e| WalletError::Parse(e.to_string()))?;
                     let label = decode_label_field(label_hex)?;
                     if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
-                        store.accounts[a_idx].receive_addresses.push(ReceiveAddress {
-                            index,
-                            address: (*addr).to_string(),
-                            label,
-                            confidential_stealth,
-                        });
+                        store.accounts[a_idx]
+                            .receive_addresses
+                            .push(ReceiveAddress {
+                                index,
+                                address: (*addr).to_string(),
+                                label,
+                                confidential_stealth,
+                                derivation_version: 1,
+                            });
+                    }
+                }
+                ["recv", alias, r_idx, stealth_str, addr, label_hex, version] => {
+                    let index = r_idx
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let confidential_stealth = stealth_str
+                        .parse::<bool>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let derivation_version = version
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    if derivation_version != 1 && derivation_version != 2 {
+                        return Err(WalletError::Parse(format!(
+                            "unsupported address derivation version: {derivation_version}"
+                        )));
+                    }
+                    let label = decode_label_field(label_hex)?;
+                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
+                        store.accounts[a_idx]
+                            .receive_addresses
+                            .push(ReceiveAddress {
+                                index,
+                                address: (*addr).to_string(),
+                                label,
+                                confidential_stealth,
+                                derivation_version,
+                            });
                     }
                 }
                 ["dir", alias, addr] => {
@@ -605,9 +764,486 @@ impl WalletStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryAmount {
+    KnownAtomic { atomic: u128, positive: bool },
+    ConfidentialHidden,
+    UnrecordedInBlock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletHistoryEntry {
+    pub block_height: u64,
+    pub tx_digest: [u8; 32],
+    pub kind_label: String,
+    pub amount: HistoryAmount,
+    pub alias: String,
+    pub address: String,
+}
+
+pub fn format_history_amount(amount: &HistoryAmount) -> String {
+    match amount {
+        HistoryAmount::KnownAtomic { atomic, positive } => {
+            let sign = if *positive { "+" } else { "-" };
+            format!(
+                "{sign}{}.{:08}",
+                atomic / ATOMIC_UNITS_PER_DNK,
+                atomic % ATOMIC_UNITS_PER_DNK
+            )
+        }
+        HistoryAmount::ConfidentialHidden => "Confidencial".to_string(),
+        HistoryAmount::UnrecordedInBlock => "Ver saldo/estado".to_string(),
+    }
+}
+
+struct WalletScanContext {
+    addresses: HashSet<String>,
+    stealth_keys: Vec<StealthWalletKeys>,
+}
+
+impl WalletScanContext {
+    fn new(account: &WalletAccount) -> Result<Self, WalletError> {
+        let mut addresses = HashSet::new();
+        let mut stealth_keys = vec![StealthWalletKeys::from_seed(
+            &account.key_material.master_seed,
+        )];
+        for entry in &account.receive_addresses {
+            if entry.derivation_version == 1 {
+                addresses.insert(entry.address.clone());
+            } else if entry.derivation_version == 2 {
+                let kind = if entry.confidential_stealth {
+                    AddressKind::Stealth
+                } else {
+                    AddressKind::Standard
+                };
+                if account
+                    .key_material
+                    .derive_protocol_address(entry.index, kind)
+                    .address
+                    != entry.address
+                {
+                    return Err(WalletError::Parse(
+                        "derived address does not match wallet seed".into(),
+                    ));
+                }
+                if entry.confidential_stealth {
+                    stealth_keys.push(account.key_material.stealth_keys(entry.index));
+                } else {
+                    addresses.insert(entry.address.clone());
+                    addresses.insert(transparent_account_id(&entry.address)?.to_string());
+                }
+            } else {
+                return Err(WalletError::Parse(
+                    "unsupported address derivation version".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            addresses,
+            stealth_keys,
+        })
+    }
+
+    fn owns_transparent(&self, address: &str) -> bool {
+        self.addresses.contains(address)
+    }
+
+    fn scans_output(&self, output: &crate::privacy::StealthOutput) -> bool {
+        self.stealth_keys
+            .iter()
+            .any(|keys| keys.scan_output(output).is_some())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPrivacyMode {
+    Transparent,
+    Confidential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAmountView {
+    KnownAtomic { atomic: u128, positive: bool },
+    InternalTransfer { atomic: u128 },
+    ConfidentialHidden,
+    UnrelatedToWallet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTxSummary {
+    pub tx_digest: [u8; 32],
+    pub nonce: u64,
+    pub mode: TxPrivacyMode,
+    pub discount_atomic: Option<u128>,
+    pub amount_view: PendingAmountView,
+    /// Confidential transactions only indicate recognized outputs, not outgoing spends.
+    pub touches_wallet: bool,
+}
+
+pub fn format_atomic_dnk(atomic: u128) -> String {
+    format!(
+        "{}.{:08} DNK",
+        atomic / ATOMIC_UNITS_PER_DNK,
+        atomic % ATOMIC_UNITS_PER_DNK
+    )
+}
+
+pub fn scan_pending_mempool_for_alias(
+    store: &WalletStore,
+    engine: &ChainEngine,
+    alias: &str,
+    reference_occupancy_ppm: Option<u128>,
+) -> Result<Vec<PendingTxSummary>, WalletError> {
+    scan_pending_transactions_for_alias(
+        store,
+        engine.mempool.pending_txs(),
+        alias,
+        reference_occupancy_ppm,
+    )
+}
+
+pub fn scan_pending_transactions_for_alias<'a>(
+    store: &WalletStore,
+    transactions: impl IntoIterator<Item = &'a HybridTx>,
+    alias: &str,
+    reference_occupancy_ppm: Option<u128>,
+) -> Result<Vec<PendingTxSummary>, WalletError> {
+    let alias = validate_alias(alias)?;
+    let account = store
+        .accounts
+        .iter()
+        .find(|account| account.alias == alias)
+        .ok_or(WalletError::UnknownAlias(alias))?;
+    let scan = WalletScanContext::new(account)?;
+
+    Ok(transactions
+        .into_iter()
+        .map(|htx| {
+            let (mode, discount_atomic, amount_view, touches_wallet) = match htx {
+                HybridTx::Transparent { tx, .. } => {
+                    let from_owned = scan.owns_transparent(&tx.from);
+                    let to_owned = scan.owns_transparent(&tx.to);
+                    let amount_view = match (from_owned, to_owned) {
+                        (true, true) => PendingAmountView::InternalTransfer {
+                            atomic: tx.amount_atomic,
+                        },
+                        (true, false) | (false, true) => PendingAmountView::KnownAtomic {
+                            atomic: tx.amount_atomic,
+                            positive: to_owned,
+                        },
+                        (false, false) => PendingAmountView::UnrelatedToWallet,
+                    };
+                    (
+                        TxPrivacyMode::Transparent,
+                        reference_occupancy_ppm.map(|occupancy| {
+                            MonetaryState::calculate_tx_discount(tx.amount_atomic, occupancy)
+                        }),
+                        amount_view,
+                        from_owned || to_owned,
+                    )
+                }
+                HybridTx::Confidential { tx, .. } => {
+                    let found = tx.outputs.iter().any(|output| scan.scans_output(output));
+                    (
+                        TxPrivacyMode::Confidential,
+                        Some(tx.discount_atomic),
+                        if found {
+                            PendingAmountView::ConfidentialHidden
+                        } else {
+                            PendingAmountView::UnrelatedToWallet
+                        },
+                        found,
+                    )
+                }
+            };
+            PendingTxSummary {
+                tx_digest: hybrid_tx_digest(htx),
+                nonce: hybrid_tx_nonce(htx),
+                mode,
+                discount_atomic,
+                amount_view,
+                touches_wallet,
+            }
+        })
+        .collect())
+}
+
+pub fn scan_wallet_history_for_alias(
+    store: &WalletStore,
+    engine: &ChainEngine,
+    alias: &str,
+) -> Result<Vec<WalletHistoryEntry>, WalletError> {
+    let valid_alias = validate_alias(alias)?;
+    let account = store
+        .accounts
+        .iter()
+        .find(|a| a.alias == valid_alias)
+        .ok_or_else(|| WalletError::UnknownAlias(valid_alias.clone()))?;
+
+    let scan = WalletScanContext::new(account)?;
+    let is_owned = |addr: &str| scan.owns_transparent(addr);
+
+    let mut entries = Vec::new();
+
+    for block_hash in engine.canonical_hashes() {
+        let Some(info) = engine.stored_block_info(block_hash) else {
+            continue;
+        };
+        let height = info.block.header.height;
+
+        if is_owned(&info.block.reward_recipient) {
+            entries.push(WalletHistoryEntry {
+                block_height: height,
+                tx_digest: *block_hash,
+                kind_label: "Mineracao".to_string(),
+                amount: HistoryAmount::UnrecordedInBlock,
+                alias: valid_alias.clone(),
+                address: info.block.reward_recipient.clone(),
+            });
+        }
+
+        for htx in &info.block.txs {
+            let digest = hybrid_tx_digest(htx);
+            match htx {
+                HybridTx::Transparent { tx, .. } => {
+                    if is_owned(&tx.to) {
+                        entries.push(WalletHistoryEntry {
+                            block_height: height,
+                            tx_digest: digest,
+                            kind_label: "Recebido".to_string(),
+                            amount: HistoryAmount::KnownAtomic {
+                                atomic: tx.amount_atomic,
+                                positive: true,
+                            },
+                            alias: valid_alias.clone(),
+                            address: tx.to.clone(),
+                        });
+                    }
+                    if is_owned(&tx.from) {
+                        entries.push(WalletHistoryEntry {
+                            block_height: height,
+                            tx_digest: digest,
+                            kind_label: "Enviado".to_string(),
+                            amount: HistoryAmount::KnownAtomic {
+                                atomic: tx.amount_atomic,
+                                positive: false,
+                            },
+                            alias: valid_alias.clone(),
+                            address: tx.from.clone(),
+                        });
+                    }
+                }
+                HybridTx::Confidential { tx, .. } => {
+                    for output in &tx.outputs {
+                        if scan.scans_output(output) {
+                            entries.push(WalletHistoryEntry {
+                                block_height: height,
+                                tx_digest: digest,
+                                kind_label: "Recebido (Stealth)".to_string(),
+                                amount: HistoryAmount::ConfidentialHidden,
+                                alias: valid_alias.clone(),
+                                address: account.primary_address.clone(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::antispam::{solve_micro_pow, AntiSpamChallenge};
+    use crate::ledger::{test_signing_key, TransferTx};
+    use crate::params::MAX_TX_DISCOUNT_ATOMIC;
+    use crate::privacy::{
+        build_confidential_tx, compute_key_image, verify_confidential_tx, KeyImageSet,
+        PedersenCommitment, RingCtInput, MIN_RING_SIZE,
+    };
+    use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
+
+    fn pending_transparent(key: &[u8; 32], to: String, amount: u128) -> HybridTx {
+        let tx = TransferTx::signed(key, to, amount).unwrap();
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: tx.digest(),
+            amount_atomic: amount,
+            occupancy_ppm: 500_000,
+        };
+        let nonce = solve_micro_pow(&challenge);
+        HybridTx::Transparent {
+            tx,
+            challenge,
+            nonce,
+        }
+    }
+
+    fn pending_confidential(address: StealthAddress, tag: u64) -> HybridTx {
+        let amount = 100_000_000;
+        let secret = Scalar::from(42u64 + tag);
+        let signer_index = 3;
+        let mut ring: Vec<[u8; 32]> = (0..MIN_RING_SIZE)
+            .map(|index| {
+                (Scalar::from(index as u64 + 100) * RISTRETTO_BASEPOINT_POINT)
+                    .compress()
+                    .to_bytes()
+            })
+            .collect();
+        ring[signer_index] = (secret * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+        let key_image = compute_key_image(&secret.to_bytes(), &ring[signer_index]).unwrap();
+        let commitment = PedersenCommitment::commit(amount + MAX_TX_DISCOUNT_ATOMIC, 3);
+        let mut ring_commitments = vec![PedersenCommitment::zero(); ring.len()];
+        ring_commitments[signer_index] = commitment;
+        let input = RingCtInput {
+            ring_members: ring,
+            ring_commitments,
+            pseudo_commitment: commitment,
+            key_image,
+        };
+        let tx = build_confidential_tx(
+            vec![input],
+            &[3],
+            &[0],
+            &[(address, amount, [7; 32], 0)],
+            &[signer_index],
+            &[secret.to_bytes()],
+            &[[8; 32]],
+            MAX_TX_DISCOUNT_ATOMIC,
+        )
+        .unwrap();
+        verify_confidential_tx(&tx, &KeyImageSet::new(), 0).unwrap();
+        let challenge = AntiSpamChallenge {
+            prev_block_hash: [0; 32],
+            tx_digest: tx.digest(),
+            amount_atomic: tx.discount_atomic,
+            occupancy_ppm: 500_000,
+        };
+        let nonce = solve_micro_pow(&challenge);
+        HybridTx::Confidential {
+            tx,
+            challenge,
+            nonce,
+        }
+    }
+
+    #[test]
+    fn pending_scan_distinguishes_directions_and_estimates_without_changing_balance() {
+        let mut store = WalletStore::new();
+        let account = store.create_account("7F3A92", "pending-seed").unwrap();
+        let alias = account.alias.clone();
+        let key = account.key_material.transparent_signing_key(0);
+        let owned_id = transparent_account_id(&account.primary_address)
+            .unwrap()
+            .to_string();
+        let second = store
+            .derive_receive_address(&alias, "", false, None)
+            .unwrap();
+        let second_key = store.accounts[0]
+            .key_material
+            .transparent_signing_key(second.index);
+        let external_key = test_signing_key(1);
+        let external_id = account_id_from_secret(&external_key).unwrap();
+        let mut engine = ChainEngine::new([1; 32], 1_000, 125);
+        engine.state.ledger.set_balance(owned_id.clone(), 42);
+        for tx in [
+            pending_transparent(&external_key, owned_id.clone(), 10),
+            pending_transparent(&key, external_id.clone(), 20_000_000),
+            pending_transparent(&second_key, owned_id.clone(), 30),
+            pending_transparent(&external_key, external_id, 40),
+        ] {
+            engine.mempool.insert_tx(tx, &[]).unwrap();
+        }
+        let summaries = scan_pending_mempool_for_alias(&store, &engine, &alias, None).unwrap();
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(
+            summaries[0].amount_view,
+            PendingAmountView::KnownAtomic {
+                atomic: 10,
+                positive: true
+            }
+        );
+        assert_eq!(
+            summaries[1].amount_view,
+            PendingAmountView::KnownAtomic {
+                atomic: 20_000_000,
+                positive: false
+            }
+        );
+        assert_eq!(
+            summaries[2].amount_view,
+            PendingAmountView::InternalTransfer { atomic: 30 }
+        );
+        assert_eq!(
+            summaries[3].amount_view,
+            PendingAmountView::UnrelatedToWallet
+        );
+        assert!(!summaries[3].touches_wallet);
+        assert!(summaries
+            .iter()
+            .all(|summary| summary.discount_atomic.is_none()));
+        for (summary, tx) in summaries.iter().zip(engine.mempool.pending_txs()) {
+            assert_eq!(summary.tx_digest, hybrid_tx_digest(tx));
+            assert_eq!(summary.nonce, hybrid_tx_nonce(tx));
+        }
+        let estimated =
+            scan_pending_mempool_for_alias(&store, &engine, &alias, Some(1_000_000)).unwrap();
+        assert_eq!(
+            estimated[1].discount_atomic,
+            Some(MonetaryState::calculate_tx_discount(20_000_000, 1_000_000))
+        );
+        let low = scan_pending_mempool_for_alias(&store, &engine, &alias, Some(0)).unwrap();
+        assert_eq!(
+            low[1].discount_atomic,
+            Some(MonetaryState::calculate_tx_discount(20_000_000, 0))
+        );
+        assert_ne!(low[1].discount_atomic, estimated[1].discount_atomic);
+        assert_eq!(engine.state.ledger.balance_of(&owned_id), 42);
+        assert!(scan_pending_mempool_for_alias(&store, &engine, "bad", None).is_err());
+        assert!(matches!(
+            scan_pending_mempool_for_alias(&store, &engine, &format_alias("123456").unwrap(), None),
+            Err(WalletError::UnknownAlias(_))
+        ));
+        assert_eq!(format_atomic_dnk(123_456_789), "1.23456789 DNK");
+    }
+
+    #[test]
+    fn pending_scan_recognizes_stealth_outputs_but_never_exposes_amount() {
+        let mut store = WalletStore::new();
+        let account = store.create_account("7F3A92", "pending-stealth").unwrap();
+        let alias = account.alias.clone();
+        let legacy =
+            StealthWalletKeys::from_seed(&account.key_material.master_seed).public_address();
+        let new_address = store
+            .derive_receive_address(&alias, "", true, None)
+            .unwrap();
+        let new_stealth = parse_stealth_address(&new_address.address).unwrap();
+        let other = StealthWalletKeys::from_seed(&[99; 32]).public_address();
+        let mut engine = ChainEngine::new([1; 32], 1_000, 125);
+        for (index, address) in [legacy, new_stealth, other].into_iter().enumerate() {
+            engine
+                .mempool
+                .insert_tx(pending_confidential(address, index as u64), &[])
+                .unwrap();
+        }
+        let summaries = scan_pending_mempool_for_alias(&store, &engine, &alias, None).unwrap();
+        assert_eq!(summaries.len(), 3);
+        for summary in &summaries[..2] {
+            assert_eq!(summary.mode, TxPrivacyMode::Confidential);
+            assert_eq!(summary.amount_view, PendingAmountView::ConfidentialHidden);
+            assert_eq!(summary.discount_atomic, Some(MAX_TX_DISCOUNT_ATOMIC));
+            assert!(summary.touches_wallet);
+        }
+        assert_eq!(
+            summaries[2].amount_view,
+            PendingAmountView::UnrelatedToWallet
+        );
+        assert!(!summaries[2].touches_wallet);
+    }
 
     #[test]
     fn alias_check_digit_detects_typos() {
@@ -635,10 +1271,24 @@ mod tests {
             .unwrap();
 
         assert_ne!(r1.address, r2.address);
-        assert!(r1.address.starts_with("dnk1"));
-        assert!(r2.address.starts_with("dnks1"));
+        assert!(r1.address.starts_with("dnk2"));
+        assert!(r2.address.starts_with("dnks2"));
         assert!(validate_dnk_address_format(&r1.address).is_ok());
         assert!(validate_dnk_address_format(&r2.address).is_ok());
+        let account = &store.accounts[0];
+        assert!(account
+            .key_material
+            .owns_derived_address(&r1.address, 3)
+            .is_some());
+        assert_eq!(
+            account_id_from_secret(&account.key_material.transparent_signing_key(r1.index))
+                .unwrap(),
+            transparent_account_id(&r1.address).unwrap()
+        );
+        assert_eq!(
+            parse_stealth_address(&r2.address).unwrap(),
+            account.key_material.stealth_keys(r2.index).public_address()
+        );
 
         let all = store.all_addresses_for_alias(&alias).unwrap();
         assert_eq!(all.len(), 3);
@@ -646,7 +1296,20 @@ mod tests {
     }
 
     #[test]
-    fn atomic_save_and_load_preserves_labels_and_version_2() {
+    fn deriving_an_address_fails_when_the_index_is_exhausted() {
+        let mut store = WalletStore::new();
+        let account = store.create_account("7F3A92", "seed").unwrap();
+        let alias = account.alias.clone();
+        account.next_index = u32::MAX;
+        assert_eq!(
+            store.derive_receive_address(&alias, "", false, None),
+            Err(WalletError::AddressIndexExhausted)
+        );
+        assert_eq!(store.accounts[0].receive_addresses.len(), 1);
+    }
+
+    #[test]
+    fn atomic_save_and_load_preserves_labels_and_version_3() {
         let mut dir = std::env::temp_dir();
         dir.push(format!(
             "sul_wallet_test_{}_{}",
@@ -663,7 +1326,7 @@ mod tests {
 
         let path = store.save_to_dir(&dir).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.starts_with("version=2\n"));
+        assert!(raw.starts_with("version=3\n"));
 
         let loaded = WalletStore::load_from_dir(&dir).unwrap();
         assert_eq!(loaded, store);
@@ -699,7 +1362,9 @@ mod tests {
             loaded.resolve_recipient(&legacy_alias).unwrap(),
             legacy_addr
         );
-        
+        loaded.save_to_dir(&dir).unwrap();
+        assert_eq!(WalletStore::load_from_dir(&dir).unwrap(), loaded);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

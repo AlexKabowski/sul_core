@@ -12,6 +12,7 @@ use crate::chain_engine::{
 };
 use crate::chain_state::{HybridBlockReport, HybridChainError, HybridTx};
 use crate::ledger::{account_id_from_secret, parse_signing_key, TransferTx};
+use crate::local_rpc;
 use crate::monetary::OCCUPANCY_SCALE;
 use crate::p2p::{
     P2pError, P2pNode, TcpPeerTransport, DEFAULT_TCP_TIMEOUT_MS, MAX_GLOBAL_MSGS_PER_TICK,
@@ -23,6 +24,8 @@ use crate::pow_randomx::{
     BlockHeader, ChainWork, ConsensusError, Hash256, RandomXHasher, RealRandomXHasher,
 };
 use crate::privacy::verify_confidential_tx_against_outputs;
+use crate::tui::run_tui_loop;
+use crate::wallet::{self, PendingAmountView, TxPrivacyMode, WalletStore};
 
 pub const DEFAULT_DATA_DIRECTORY: &str = ".sul-node";
 pub const DEFAULT_GENESIS_SEED: Hash256 = [0x53; 32];
@@ -31,6 +34,7 @@ pub const DEFAULT_INITIAL_SUPPLY_SUL: u128 = DEFAULT_INITIAL_SUPPLY_DNK;
 pub const DEFAULT_INITIAL_EMISSION_BPS: u128 = 125;
 pub const DEFAULT_OCCUPANCY_PPM: u128 = 500_000;
 pub const DEFAULT_MAX_NONCE_ATTEMPTS: u64 = 1_000_000;
+pub const DEFAULT_LOCAL_RPC_ADDRESS: &str = "127.0.0.1:18444";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStatus {
@@ -358,6 +362,30 @@ pub fn run_cli_args<H: RandomXHasher>(
     let options = parse_options(&args[1..])?;
 
     match command {
+        "tui" => {
+            reject_unknown_options(&options, &["account", "alias", "network", "peers"])?;
+            let account = options
+                .get("account")
+                .map(String::as_str)
+                .unwrap_or("default_account");
+            let alias = options.get("alias").map(String::as_str);
+            let network = options
+                .get("network")
+                .map(String::as_str)
+                .unwrap_or("Devnet");
+            let peers = options
+                .get("peers")
+                .map(|v| {
+                    v.parse::<usize>().map_err(|e| {
+                        RpcError::InvalidArgument(format!("invalid --peers count: {e}"))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0);
+
+            run_tui_loop(rpc, hasher, account, alias, network, peers)?;
+            Ok("tui_closed=true".into())
+        }
         "status" => {
             reject_unknown_options(&options, &[])?;
             let status = rpc.status();
@@ -380,7 +408,8 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "account must not be empty".into(),
                 ));
             }
-            let balance = rpc.balance(account);
+            let account_id = cli_ledger_account(account)?;
+            let balance = rpc.balance(account_id);
             Ok(format!(
                 "account={account}\nbalance_dnk={}\nbalance_atomic={}",
                 balance.dnk, balance.atomic_units
@@ -398,8 +427,8 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "secret-key",
                 ],
             )?;
-            let from = required_option(&options, "from")?.to_string();
-            let to = required_option(&options, "to")?.to_string();
+            let from = cli_account_id(required_option(&options, "from")?)?.to_string();
+            let to = cli_account_id(required_option(&options, "to")?)?.to_string();
             if from.trim().is_empty() || to.trim().is_empty() {
                 return Err(RpcError::InvalidArgument(
                     "--from and --to must not be empty".into(),
@@ -456,7 +485,7 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "max-nonce-attempts",
                 ],
             )?;
-            let miner = required_option(&options, "miner")?;
+            let miner = cli_ledger_account(required_option(&options, "miner")?)?;
             let occupancy_ppm = optional_u128(&options, "occupancy-ppm", DEFAULT_OCCUPANCY_PPM)?;
             let target = match options.get("target") {
                 Some(value) => parse_hash(value)?,
@@ -518,6 +547,15 @@ pub fn run_node_cli(args: &[String]) -> Result<String, RpcError> {
         return Ok(usage());
     }
     let (command_args, data_directory) = take_data_directory(args)?;
+    if command_args.first().map(String::as_str) == Some("pending") {
+        if command_args
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            return Ok(command_usage("pending"));
+        }
+        return run_pending_cli(&command_args[1..]);
+    }
     if command_args.first().map(String::as_str) == Some("run") {
         if command_args
             .iter()
@@ -583,7 +621,19 @@ fn queue_message(transport: &mut TcpPeerTransport, peer_id: &str, message: crate
 
 fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, RpcError> {
     let options = parse_options(args)?;
-    reject_unknown_options(&options, &["listen", "peer-id", "peers"])?;
+    reject_unknown_options(
+        &options,
+        &[
+            "listen",
+            "peer-id",
+            "peers",
+            "rpc-enabled",
+            "rpc-addr",
+            "rpc-cert",
+            "rpc-key",
+            "rpc-client-ca",
+        ],
+    )?;
     let listen = options
         .get("listen")
         .map(String::as_str)
@@ -602,6 +652,39 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
             DEFAULT_INITIAL_EMISSION_BPS,
         ),
         Err(error) => return Err(RpcError::Persistence(error)),
+    };
+    let rpc_enabled = options
+        .get("rpc-enabled")
+        .map(String::as_str)
+        .unwrap_or("true")
+        .parse::<bool>()
+        .map_err(|error| RpcError::InvalidArgument(format!("invalid --rpc-enabled: {error}")))?;
+    let local_rpc_config = if rpc_enabled {
+        let address = parse_local_rpc_address(
+            options
+                .get("rpc-addr")
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_LOCAL_RPC_ADDRESS),
+        )?;
+        let config = local_rpc::server_config(
+            std::path::Path::new(required_option(&options, "rpc-cert")?),
+            std::path::Path::new(required_option(&options, "rpc-key")?),
+            std::path::Path::new(required_option(&options, "rpc-client-ca")?),
+        )
+        .map_err(|error| {
+            RpcError::InvalidArgument(format!("local RPC TLS configuration: {error}"))
+        })?;
+        Some((address, config))
+    } else {
+        if ["rpc-addr", "rpc-cert", "rpc-key", "rpc-client-ca"]
+            .iter()
+            .any(|name| options.contains_key(*name))
+        {
+            return Err(RpcError::InvalidArgument(
+                "local RPC options cannot be used with --rpc-enabled false".into(),
+            ));
+        }
+        None
     };
     let genesis_hash = engine.canonical_hashes().first().copied().ok_or_else(|| {
         RpcError::InvalidArgument(
@@ -622,6 +705,17 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
             "--peer-id must differ from every configured peer ID".into(),
         ));
     }
+    let local_rpc = local_rpc_config
+        .map(|(address, config)| {
+            local_rpc::LocalRpcServer::start(
+                address,
+                config,
+                engine.mempool.pending_txs().cloned().collect(),
+            )
+            .map_err(|error| RpcError::InvalidArgument(format!("local RPC startup: {error}")))
+        })
+        .transpose()?;
+    let mut published_mempool = engine.mempool.pending_tx_ids().collect::<Vec<_>>();
 
     let mut node = P2pNode::new(peer_id.clone(), engine.genesis_seed, genesis_hash)
         .with_tls_fingerprint(transport.tls_fingerprint())
@@ -641,6 +735,12 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
     );
 
     loop {
+        if let Some(server) = &local_rpc {
+            server
+                .check_worker()
+                .map_err(|error| RpcError::P2p(error.to_string()))?;
+            publish_mempool(server, &engine, &mut published_mempool)?;
+        }
         let peers_before_accept: std::collections::HashSet<_> =
             transport.connected_peers().into_iter().collect();
         transport.accept_incoming().map_err(p2p_error)?;
@@ -670,6 +770,9 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
                     let is_hello = matches!(&message, crate::p2p::P2pMessage::Hello { .. });
                     match node.handle_message(&remote_id, message, &mut engine, &hasher, "miner") {
                         Ok(outbound) => {
+                            if let Some(server) = &local_rpc {
+                                publish_mempool(server, &engine, &mut published_mempool)?;
+                            }
                             if is_hello && logged_peers.insert(remote_id.to_string()) {
                                 if let Some(peer) = node.peer_summary(&remote_id) {
                                     println!(
@@ -740,6 +843,139 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
 
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn publish_mempool(
+    server: &local_rpc::LocalRpcServer,
+    engine: &ChainEngine,
+    published: &mut Vec<Hash256>,
+) -> Result<(), RpcError> {
+    let current = engine.mempool.pending_tx_ids().collect::<Vec<_>>();
+    if current != *published {
+        server
+            .publish(engine.mempool.pending_txs().cloned().collect())
+            .map_err(|error| RpcError::P2p(error.to_string()))?;
+        *published = current;
+    }
+    Ok(())
+}
+
+fn cli_account_id(account: &str) -> Result<&str, RpcError> {
+    if account.starts_with("dnk1") || account.starts_with("dnk2") || account.starts_with("dnks") {
+        wallet::transparent_account_id(account)
+            .map_err(|error| RpcError::InvalidArgument(error.to_string()))
+    } else {
+        Ok(account)
+    }
+}
+
+fn cli_ledger_account(account: &str) -> Result<&str, RpcError> {
+    if account.starts_with("dnk2") {
+        cli_account_id(account)
+    } else {
+        Ok(account)
+    }
+}
+
+fn parse_local_rpc_address(value: &str) -> Result<SocketAddr, RpcError> {
+    let address: SocketAddr = value.parse().map_err(|error| {
+        RpcError::InvalidArgument(format!("invalid local RPC address: {error}"))
+    })?;
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(RpcError::InvalidArgument(
+            "local RPC address must be loopback with a nonzero port".into(),
+        ));
+    }
+    Ok(address)
+}
+
+fn run_pending_cli(args: &[String]) -> Result<String, RpcError> {
+    let options = parse_options(args)?;
+    reject_unknown_options(
+        &options,
+        &[
+            "alias",
+            "wallet-dir",
+            "rpc-addr",
+            "rpc-cert",
+            "rpc-key",
+            "rpc-server-ca",
+            "occupancy-ppm",
+        ],
+    )?;
+    let occupancy = options
+        .get("occupancy-ppm")
+        .map(|value| {
+            let parsed = value.parse::<u128>().map_err(|error| {
+                RpcError::InvalidArgument(format!("invalid --occupancy-ppm: {error}"))
+            })?;
+            if parsed > OCCUPANCY_SCALE {
+                return Err(RpcError::InvalidArgument(format!(
+                    "occupancy must be at most {OCCUPANCY_SCALE} ppm"
+                )));
+            }
+            Ok(parsed)
+        })
+        .transpose()?;
+    let alias = required_option(&options, "alias")?;
+    let store = WalletStore::load_from_dir(std::path::Path::new(required_option(
+        &options,
+        "wallet-dir",
+    )?))
+    .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
+    let address = parse_local_rpc_address(
+        options
+            .get("rpc-addr")
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_LOCAL_RPC_ADDRESS),
+    )?;
+    let config = local_rpc::client_config(
+        std::path::Path::new(required_option(&options, "rpc-cert")?),
+        std::path::Path::new(required_option(&options, "rpc-key")?),
+        std::path::Path::new(required_option(&options, "rpc-server-ca")?),
+    )
+    .map_err(|error| RpcError::InvalidArgument(format!("local RPC TLS configuration: {error}")))?;
+    let txs = local_rpc::fetch(address, config)
+        .map_err(|error| RpcError::P2p(format!("local RPC request: {error}")))?;
+    let summaries = wallet::scan_pending_transactions_for_alias(&store, &txs, alias, occupancy)
+        .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
+    let mut output = format!("source=live\npending_count={}", summaries.len());
+    for (index, summary) in summaries.iter().enumerate() {
+        let mode = match summary.mode {
+            TxPrivacyMode::Transparent => "transparent",
+            TxPrivacyMode::Confidential => "confidential",
+        };
+        let discount_kind = match (summary.mode, summary.discount_atomic) {
+            (_, None) => "unknown",
+            (TxPrivacyMode::Transparent, Some(_)) => "estimate",
+            (TxPrivacyMode::Confidential, Some(_)) => "explicit",
+        };
+        let discount = summary
+            .discount_atomic
+            .map_or_else(|| "unknown".into(), |value| value.to_string());
+        let amount = match &summary.amount_view {
+            PendingAmountView::KnownAtomic { atomic, positive } => {
+                format!(
+                    "{}{}",
+                    if *positive { "+" } else { "-" },
+                    wallet::format_atomic_dnk(*atomic)
+                )
+            }
+            PendingAmountView::InternalTransfer { atomic } => {
+                format!(
+                    "internal_send_and_receive:{}",
+                    wallet::format_atomic_dnk(*atomic)
+                )
+            }
+            PendingAmountView::ConfidentialHidden => "confidential_hidden".into(),
+            PendingAmountView::UnrelatedToWallet => "not_detected".into(),
+        };
+        output.push_str(&format!(
+            "\ntx.{index}.digest={}\ntx.{index}.nonce={}\ntx.{index}.mode={mode}\ntx.{index}.discount_atomic={discount}\ntx.{index}.discount_kind={discount_kind}\ntx.{index}.amount={amount}\ntx.{index}.touches_wallet={}",
+            hex_hash(&summary.tx_digest), summary.nonce, summary.touches_wallet
+        ));
+    }
+    Ok(output)
 }
 
 fn parse_peer_specs(value: &str) -> Result<Vec<(String, SocketAddr)>, RpcError> {
@@ -931,7 +1167,7 @@ fn unix_timestamp() -> Result<u64, RpcError> {
 }
 
 fn usage() -> String {
-    "usage: sul-node <status|balance|send|mine|snapshot|run> [options] [--data-dir PATH]".into()
+    "usage: sul-node <status|balance|send|mine|snapshot|run|pending|tui> [options] [--data-dir PATH]".into()
 }
 
 fn command_usage(command: &str) -> String {
@@ -941,7 +1177,9 @@ fn command_usage(command: &str) -> String {
         "send" => "usage: sul-node send --from <ID> --to <ID> --amount-dnk <DNK> --secret-key <HEX> [--occupancy-ppm <PPM>] [--data-dir PATH]".into(),
         "mine" => "usage: sul-node mine --miner <ID> [--occupancy-ppm <PPM>] [--target <HEX64>] [--timestamp <SECS>] [--max-nonce-attempts <N>] [--data-dir PATH]".into(),
         "snapshot" => "usage: sul-node snapshot [--data-dir PATH]".into(),
-        "run" => "usage: sul-node run --peer-id <ID> [--listen <ADDR>] [--peers <ID@ADDR,...>] [--data-dir PATH]".into(),
+        "run" => "usage: sul-node run --peer-id <ID> [--listen <ADDR>] [--peers <ID@ADDR,...>] [--rpc-enabled <true|false>] [--rpc-addr <LOOPBACK>] [--rpc-cert <DER>] [--rpc-key <PKCS8-DER>] [--rpc-client-ca <DER>] [--data-dir PATH]".into(),
+        "pending" => "usage: sul-node pending --alias <ALIAS> --wallet-dir <PATH> --rpc-cert <DER> --rpc-key <PKCS8-DER> --rpc-server-ca <DER> [--rpc-addr <LOOPBACK>] [--occupancy-ppm <PPM>]".into(),
+        "tui" => "usage: sul-node tui [--account <ID>] [--alias <DNK-XXXXXX-D>] [--network <NAME>] [--peers <N>] [--data-dir PATH]".into(),
         _ => usage(),
     }
 }
@@ -951,6 +1189,93 @@ mod tests {
     use super::*;
     use crate::ledger::{test_account, test_signing_key, test_transfer};
     use crate::pow_randomx::{MockRandomXHasher, MAX_DIFFICULTY_TARGET};
+
+    fn write_test_identity(directory: &std::path::Path, name: &str) -> (PathBuf, PathBuf) {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = directory.join(format!("{name}.der"));
+        let key = directory.join(format!("{name}.key.der"));
+        std::fs::write(&cert, identity.cert.der()).unwrap();
+        std::fs::write(&key, identity.key_pair.serialize_der()).unwrap();
+        (cert, key)
+    }
+
+    #[test]
+    fn pending_cli_reads_authenticated_live_mempool_and_rejects_bad_client() {
+        let directory = std::env::temp_dir().join(format!(
+            "sul_local_rpc_test_{}_{}",
+            std::process::id(),
+            unix_timestamp().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let (server_cert, server_key) = write_test_identity(&directory, "server");
+        let (client_cert, client_key) = write_test_identity(&directory, "client");
+        let (bad_cert, bad_key) = write_test_identity(&directory, "bad");
+        let config = local_rpc::server_config(&server_cert, &server_key, &client_cert).unwrap();
+        let server =
+            local_rpc::LocalRpcServer::start("127.0.0.1:0".parse().unwrap(), config, vec![])
+                .unwrap();
+        let mut wallet = WalletStore::new();
+        let account = wallet.create_account("7F3A92", "rpc-test-seed").unwrap();
+        let alias = account.alias.clone();
+        let account_id = wallet::transparent_account_id(&account.primary_address)
+            .unwrap()
+            .to_string();
+        wallet.save_to_dir(&directory).unwrap();
+        let tx = {
+            let transfer =
+                TransferTx::signed(&test_signing_key(1), account_id, 100_000_000).unwrap();
+            let challenge = AntiSpamChallenge {
+                prev_block_hash: [0; 32],
+                tx_digest: transfer.digest(),
+                amount_atomic: transfer.amount_atomic,
+                occupancy_ppm: 500_000,
+            };
+            let nonce = solve_micro_pow(&challenge);
+            HybridTx::Transparent {
+                tx: transfer,
+                challenge,
+                nonce,
+            }
+        };
+        let path = |value: &std::path::Path| value.to_string_lossy().into_owned();
+        let args = vec![
+            "--alias".into(),
+            alias,
+            "--wallet-dir".into(),
+            path(&directory),
+            "--rpc-addr".into(),
+            server.address().to_string(),
+            "--rpc-cert".into(),
+            path(&client_cert),
+            "--rpc-key".into(),
+            path(&client_key),
+            "--rpc-server-ca".into(),
+            path(&server_cert),
+            "--occupancy-ppm".into(),
+            "500000".into(),
+        ];
+        let empty = run_pending_cli(&args).unwrap();
+        assert!(empty.contains("source=live\npending_count=0"));
+        let stalled = std::net::TcpStream::connect(server.address()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut engine = ChainEngine::new([1; 32], 1_000, 125);
+        let mut published = Vec::new();
+        engine.mempool.insert_tx(tx, &[]).unwrap();
+        publish_mempool(&server, &engine, &mut published).unwrap();
+        let output = run_pending_cli(&args).unwrap();
+        assert!(output.contains("pending_count=1"));
+        assert!(output.contains("amount=+1.00000000 DNK"));
+        assert!(output.contains("discount_kind=estimate"));
+        drop(stalled);
+        let bad = local_rpc::client_config(&bad_cert, &bad_key, &server_cert).unwrap();
+        assert!(local_rpc::fetch(server.address(), bad).is_err());
+        let wrong_server = local_rpc::client_config(&client_cert, &client_key, &bad_cert).unwrap();
+        assert!(local_rpc::fetch(server.address(), wrong_server).is_err());
+        drop(server);
+        let unavailable = run_pending_cli(&args);
+        assert!(unavailable.is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     fn sample_tx(occupancy_ppm: u128) -> HybridTx {
         let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_DNK);
@@ -1014,6 +1339,51 @@ mod tests {
         .unwrap();
         assert!(output.starts_with("transaction="));
         assert_eq!(rpc.status().mempool_len, 1);
+    }
+
+    #[test]
+    fn cli_send_accepts_interoperable_wallet_addresses() {
+        let mut wallet = WalletStore::new();
+        let account = wallet.create_account("7F3A92", "send-test").unwrap();
+        let alias = account.alias.clone();
+        let from = account.primary_address.clone();
+        let key = account.key_material.transparent_signing_key(0);
+        let to = wallet
+            .derive_receive_address(&alias, "", false, None)
+            .unwrap()
+            .address;
+        let mut engine = ChainEngine::new([2; 32], 1_000, 125);
+        engine.state.ledger.set_balance(
+            wallet::transparent_account_id(&from).unwrap().to_string(),
+            42,
+        );
+        let mut rpc = NodeRpc::new(&mut engine, None);
+        let balance = run_cli_args(
+            &["balance".into(), "--account".into(), from.clone()],
+            &mut rpc,
+            &MockRandomXHasher,
+        )
+        .unwrap();
+        assert!(balance.contains("balance_atomic=42"));
+        let args = [
+            "send".into(),
+            "--from".into(),
+            from.clone(),
+            "--to".into(),
+            to.clone(),
+            "--amount-dnk".into(),
+            "1".into(),
+            "--secret-key".into(),
+            key.iter().map(|byte| format!("{byte:02x}")).collect(),
+        ];
+        run_cli_args(&args, &mut rpc, &MockRandomXHasher).unwrap();
+        let HybridTx::Transparent { tx, .. } = rpc.engine.mempool.pending_txs().next().unwrap()
+        else {
+            panic!("expected transparent transaction");
+        };
+        assert_eq!(tx.from, wallet::transparent_account_id(&from).unwrap());
+        assert_eq!(tx.to, wallet::transparent_account_id(&to).unwrap());
+        assert!(tx.verify_authorization());
     }
 
     #[test]
@@ -1191,5 +1561,32 @@ mod tests {
         assert_eq!(peers[0].0, "alpha");
         assert!(parse_peer_specs("alpha@127.0.0.1:8333,alpha@127.0.0.1:8334").is_err());
         assert!(parse_peer_specs("alpha@bad-address").is_err());
+    }
+
+    #[test]
+    fn daemon_requires_rpc_credentials_or_explicit_opt_out() {
+        let directory = std::env::temp_dir().join(format!(
+            "sul_daemon_rpc_test_{}_{}",
+            std::process::id(),
+            unix_timestamp().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let args = ["--peer-id".into(), "test".into()];
+        let error = run_p2p_daemon(&args, directory.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing required option --rpc-cert"));
+        let args = [
+            "--peer-id".into(),
+            "test".into(),
+            "--rpc-enabled".into(),
+            "false".into(),
+        ];
+        let error = run_p2p_daemon(&args, directory.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("before the local chain contains a genesis block"));
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(parse_local_rpc_address("0.0.0.0:18444").is_err());
     }
 }

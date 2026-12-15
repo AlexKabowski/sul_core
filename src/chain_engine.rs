@@ -297,6 +297,17 @@ impl Mempool {
         self.entries.len()
     }
 
+    pub fn pending_txs(&self) -> impl Iterator<Item = &HybridTx> {
+        self.order.iter().filter_map(|id| self.entries.get(id))
+    }
+
+    pub(crate) fn pending_tx_ids(&self) -> impl Iterator<Item = Hash256> + '_ {
+        self.order
+            .iter()
+            .filter(|id| self.entries.contains_key(*id))
+            .copied()
+    }
+
     pub fn insert_tx(
         &mut self,
         tx: HybridTx,

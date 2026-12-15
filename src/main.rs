@@ -384,9 +384,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         match rpc_cli::run_node_cli(&args) {
-            Ok(output) => println!("{output}"),
-            Err(error) => {
-                eprintln!("Node command failed: {error}");
+            Ok(output) => {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
                 std::process::exit(1);
             }
         }
