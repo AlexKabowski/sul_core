@@ -1533,7 +1533,10 @@ impl P2pNode {
                 let digest = hybrid_tx_digest(&tx);
                 if !self.seen_tx_digests.contains(&digest) {
                     let anchors = engine.recent_block_hashes();
-                    match engine.mempool.insert_tx(tx.clone(), &anchors) {
+                    match engine
+                        .mempool
+                        .insert_tx(tx.clone(), &engine.genesis_seed, &anchors)
+                    {
                         Ok(_) => {
                             self.remember_tx(digest);
                             for peer in self.peers.iter() {
@@ -2988,7 +2991,7 @@ mod tests {
             &mut downstream_engine,
             &mut mesh,
         );
-        let transfer = crate::ledger::test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let transfer = crate::ledger::test_transfer(&seed, 1, 2, ATOMIC_UNITS_PER_SUL);
         let challenge = crate::antispam::AntiSpamChallenge {
             prev_block_hash: hash,
             tx_digest: transfer.digest(),

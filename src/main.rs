@@ -506,18 +506,26 @@ mod tests {
         let mut fast_state = MonetaryState::new(initial_supply_sul, INITIAL_EMISSION_BPS);
         let mut general_state = fast_state.clone();
         let txs = [(0, 1, 10 * ATOMIC_UNITS_PER_SUL)];
-        let general_txs =
-            [
-                TransferTx::signed(&secret_0, account_1.clone(), 10 * ATOMIC_UNITS_PER_SUL)
-                    .unwrap(),
-            ];
+        let general_txs = [TransferTx::signed(
+            &secret_0,
+            &[0; 32],
+            account_1.clone(),
+            10 * ATOMIC_UNITS_PER_SUL,
+        )
+        .unwrap()];
         let occupancy_ppm = OCCUPANCY_SCALE * 85 / 100;
 
         let (fast_summary, _) = fast
             .apply_block(&mut fast_state, &txs, occupancy_ppm)
             .expect("fast ledger block should be valid");
         let general_summary = general
-            .apply_block(&mut general_state, &general_txs, "miner", occupancy_ppm)
+            .apply_block(
+                &mut general_state,
+                &[0; 32],
+                &general_txs,
+                "miner",
+                occupancy_ppm,
+            )
             .expect("general ledger block should be valid");
 
         assert_eq!(fast_summary, general_summary);

@@ -45,7 +45,7 @@ Denax is engineered to overcome both arbitrary fiat inflation and the deflationa
 ## Documentation
 
 * **Litepaper (Executive Overview):** [`Litepaper_pt-BR.md`](./LITEPAPER.md) — High-level economic thesis and supply dynamics of Denax (`DNK`).
-* **Technical Whitepaper (Full Math & Rust Specs):** [`Whitepaper_pt-BR.md`](./Projeto%20SUL.md) — Complete LaTeX equations, regime stress analysis, academic references, and `MonetaryState` specifications.
+* **Technical Whitepaper (Full Math & Rust Specs):** [`Whitepaper_pt-BR.md`](./Whitepaper.md) — Complete LaTeX equations, regime stress analysis, academic references, and `MonetaryState` specifications.
 
 ---
 
@@ -119,6 +119,16 @@ Block occupancy is consensus-derived from the number of included transactions
 relative to the protocol transaction limit. Miners may omit `--occupancy-ppm`;
 when supplied, it must equal that objective value. Transaction challenges may
 use a conservative occupancy estimate, but cannot understate block occupancy.
+Blocks must not repeat a hybrid transaction ID within the block or its canonical
+ancestry. This consensus change also rejects existing snapshots containing such
+duplicates; nodes must upgrade together to enforce the same rule.
+Block header version 1 is active from genesis at every height; no later header
+version or activation height has been defined.
+
+`DiskStore::load_engine_snapshot` validates canonical header history and
+replayed state, but does **not** verify actual proof of work. For full PoW
+verification, use `load_and_verify_engine_snapshot` with a real RandomX hasher.
+The existing CLI and daemon snapshot-loading paths use the former method.
 
 New wallet addresses use versioned `dnk2` transparent and `dnks2` stealth
 formats. They encode protocol-compatible public keys; transparent account IDs

@@ -386,6 +386,17 @@ pub fn derive_seed_for_height(height: u64, genesis_seed: &Hash256) -> Hash256 {
 }
 
 impl BlockHeader {
+    /// Validates the version active at this header's height. V1 is active from genesis.
+    pub fn validate_version(&self) -> Result<(), ConsensusError> {
+        if self.version != BLOCK_HEADER_VERSION_V1 {
+            return Err(ConsensusError::UnsupportedHeaderVersion {
+                expected: BLOCK_HEADER_VERSION_V1,
+                actual: self.version,
+            });
+        }
+        Ok(())
+    }
+
     pub fn validate_parent_with_history(
         &self,
         parent: &BlockHeader,
@@ -576,6 +587,34 @@ impl RandomXHasher for RealRandomXHasher {
 mod tests {
     use super::*;
     use crate::params::DIFFICULTY_RETARGET_WINDOW_BLOCKS;
+
+    #[test]
+    fn header_version_is_v1_from_genesis_at_all_heights() {
+        let mut header = BlockHeader {
+            version: BLOCK_HEADER_VERSION_V1,
+            height: 0,
+            prev_block_hash: [0; 32],
+            merkle_root: [0; 32],
+            timestamp: 0,
+            difficulty_target: MAX_DIFFICULTY_TARGET,
+            nonce: 0,
+        };
+        for height in [0, 1, u64::MAX] {
+            header.height = height;
+            header.version = BLOCK_HEADER_VERSION_V1;
+            assert!(header.validate_version().is_ok());
+            for version in [0, 2, u32::MAX] {
+                header.version = version;
+                assert_eq!(
+                    header.validate_version(),
+                    Err(ConsensusError::UnsupportedHeaderVersion {
+                        expected: BLOCK_HEADER_VERSION_V1,
+                        actual: version,
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn chainwork_uses_exact_target_division_and_checked_512_bit_addition() {

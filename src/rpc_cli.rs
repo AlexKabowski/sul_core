@@ -23,6 +23,7 @@ use crate::params::ATOMIC_UNITS_PER_DNK;
 use crate::persistence::{DiskStore, PersistenceError};
 use crate::pow_randomx::{
     BlockHeader, ChainWork, ConsensusError, Hash256, RandomXHasher, RealRandomXHasher,
+    BLOCK_HEADER_VERSION_V1,
 };
 use crate::privacy::verify_confidential_tx_against_outputs;
 use crate::tui::run_tui_loop;
@@ -156,7 +157,7 @@ impl<'a> NodeRpc<'a> {
 
     pub fn submit_tx(&mut self, tx: HybridTx) -> Result<Hash256, RpcError> {
         if let HybridTx::Transparent { tx, .. } = &tx {
-            if !tx.verify_authorization() {
+            if !tx.verify_authorization(&self.engine.genesis_seed) {
                 return Err(RpcError::Chain(
                     ChainEngineError::InvalidTransparentAuthorization,
                 ));
@@ -187,7 +188,7 @@ impl<'a> NodeRpc<'a> {
         let recent = self.engine.recent_block_hashes();
         self.engine
             .mempool
-            .insert_tx(tx, &recent)
+            .insert_tx(tx, &self.engine.genesis_seed, &recent)
             .map_err(RpcError::Chain)
     }
 
@@ -258,7 +259,7 @@ impl<'a> NodeRpc<'a> {
             .into());
         }
         let mut header = BlockHeader {
-            version: 1,
+            version: BLOCK_HEADER_VERSION_V1,
             height,
             prev_block_hash,
             merkle_root: compute_block_merkle_root(&txs, &reward_recipient, occupancy_ppm),
@@ -480,8 +481,9 @@ pub fn run_cli_args<H: RandomXHasher>(
                     "--from does not match the supplied signing key".into(),
                 ));
             }
-            let transfer = TransferTx::signed(&secret_key, to, amount_atomic)
-                .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
+            let transfer =
+                TransferTx::signed(&secret_key, &rpc.engine.genesis_seed, to, amount_atomic)
+                    .map_err(|error| RpcError::InvalidArgument(error.to_string()))?;
             let challenge = AntiSpamChallenge {
                 prev_block_hash: rpc.engine.tip_hash().unwrap_or([0; 32]),
                 tx_digest: transfer.digest(),
@@ -1310,7 +1312,8 @@ mod tests {
         wallet.save_to_dir(&directory).unwrap();
         let tx = {
             let transfer =
-                TransferTx::signed(&test_signing_key(1), account_id, 100_000_000).unwrap();
+                TransferTx::signed(&test_signing_key(1), &[1; 32], account_id, 100_000_000)
+                    .unwrap();
             let challenge = AntiSpamChallenge {
                 prev_block_hash: [0; 32],
                 tx_digest: transfer.digest(),
@@ -1347,7 +1350,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let mut engine = ChainEngine::new([1; 32], 1_000, 125);
         let mut published = Vec::new();
-        engine.mempool.insert_tx(tx, &[]).unwrap();
+        engine
+            .mempool
+            .insert_tx(tx, &engine.genesis_seed, &[])
+            .unwrap();
         publish_mempool(&server, &engine, &mut published).unwrap();
         let output = run_pending_cli(&args).unwrap();
         assert!(output.contains("pending_count=1"));
@@ -1364,8 +1370,8 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    fn sample_tx(occupancy_ppm: u128) -> HybridTx {
-        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_DNK);
+    fn sample_tx(chain_id: &[u8; 32], occupancy_ppm: u128) -> HybridTx {
+        let transfer = test_transfer(chain_id, 1, 2, ATOMIC_UNITS_PER_DNK);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: transfer.digest(),
@@ -1470,7 +1476,7 @@ mod tests {
         };
         assert_eq!(tx.from, wallet::transparent_account_id(&from).unwrap());
         assert_eq!(tx.to, wallet::transparent_account_id(&to).unwrap());
-        assert!(tx.verify_authorization());
+        assert!(tx.verify_authorization(&rpc.engine.genesis_seed));
     }
 
     #[test]
@@ -1489,7 +1495,8 @@ mod tests {
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
 
-        rpc.submit_tx(sample_tx(DEFAULT_OCCUPANCY_PPM)).unwrap();
+        rpc.submit_tx(sample_tx(&[0xA2; 32], DEFAULT_OCCUPANCY_PPM))
+            .unwrap();
         assert_eq!(rpc.status().mempool_len, 1);
         let mined = rpc
             .mine_block(
@@ -1537,7 +1544,8 @@ mod tests {
             .set_balance(bob, 5 * ATOMIC_UNITS_PER_DNK);
         let mut rpc = NodeRpc::new(&mut engine, None);
         let hasher = MockRandomXHasher;
-        rpc.submit_tx(sample_tx(DEFAULT_OCCUPANCY_PPM)).unwrap();
+        rpc.submit_tx(sample_tx(&[0xA4; 32], DEFAULT_OCCUPANCY_PPM))
+            .unwrap();
 
         let result = rpc.mine_block_with_limit(
             &hasher,
@@ -1560,7 +1568,7 @@ mod tests {
             tx,
             challenge,
             nonce,
-        } = sample_tx(DEFAULT_OCCUPANCY_PPM)
+        } = sample_tx(&[0xA5; 32], DEFAULT_OCCUPANCY_PPM)
         else {
             unreachable!()
         };
@@ -1589,7 +1597,8 @@ mod tests {
         let mut engine = ChainEngine::new([0xA3; 32], 1_000, 125);
         {
             let mut rpc = NodeRpc::new(&mut engine, Some(&store));
-            rpc.submit_tx(sample_tx(DEFAULT_OCCUPANCY_PPM)).unwrap();
+            rpc.submit_tx(sample_tx(&[0xA3; 32], DEFAULT_OCCUPANCY_PPM))
+                .unwrap();
             rpc.save_snapshot().unwrap();
         }
 

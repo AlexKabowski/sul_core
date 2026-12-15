@@ -1380,7 +1380,7 @@ mod tests {
     use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 
     fn pending_transparent(key: &[u8; 32], to: String, amount: u128) -> HybridTx {
-        let tx = TransferTx::signed(key, to, amount).unwrap();
+        let tx = TransferTx::signed(key, &[1; 32], to, amount).unwrap();
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: tx.digest(),
@@ -1468,7 +1468,10 @@ mod tests {
             pending_transparent(&second_key, owned_id.clone(), 30),
             pending_transparent(&external_key, external_id, 40),
         ] {
-            engine.mempool.insert_tx(tx, &[]).unwrap();
+            engine
+                .mempool
+                .insert_tx(tx, &engine.genesis_seed, &[])
+                .unwrap();
         }
         let summaries = scan_pending_mempool_for_alias(&store, &engine, &alias, None).unwrap();
         assert_eq!(summaries.len(), 4);
@@ -1539,7 +1542,11 @@ mod tests {
         for (index, address) in [legacy, new_stealth, other].into_iter().enumerate() {
             engine
                 .mempool
-                .insert_tx(pending_confidential(address, index as u64), &[])
+                .insert_tx(
+                    pending_confidential(address, index as u64),
+                    &engine.genesis_seed,
+                    &[],
+                )
                 .unwrap();
         }
         let summaries = scan_pending_mempool_for_alias(&store, &engine, &alias, None).unwrap();

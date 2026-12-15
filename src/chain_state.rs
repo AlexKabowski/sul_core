@@ -226,7 +226,7 @@ impl HybridChainState {
 
                     let discount =
                         MonetaryState::calculate_tx_discount(tx.amount_atomic, occupancy_ppm);
-                    if let Err(err) = self.ledger.apply_transfer(tx, discount) {
+                    if let Err(err) = self.ledger.apply_transfer(tx, genesis_seed, discount) {
                         self.rollback(ledger_snap, keys_snap, outputs_snap, monetary_snap);
                         return Err(err.into());
                     }
@@ -400,7 +400,7 @@ mod tests {
         let discount = crate::params::MAX_TX_DISCOUNT_ATOMIC;
         let prev_block_hash = [0u8; 32];
 
-        let transfer_tx = test_transfer(1, 2, amount);
+        let transfer_tx = test_transfer(&[0xAA; 32], 1, 2, amount);
         let ch_ok = AntiSpamChallenge {
             prev_block_hash,
             tx_digest: transfer_tx.digest(),
@@ -425,7 +425,7 @@ mod tests {
             spam_nonce = spam_nonce.wrapping_add(1);
         }
         let t_spam = HybridTx::Transparent {
-            tx: test_transfer(1, 2, amount),
+            tx: test_transfer(&[0xAA; 32], 1, 2, amount),
             challenge: ch_spam,
             nonce: spam_nonce,
         };
@@ -565,7 +565,7 @@ mod tests {
         chain.ledger.set_balance(bob, 0);
 
         let amount = ATOMIC_UNITS_PER_SUL;
-        let transfer = test_transfer(1, 2, amount);
+        let transfer = test_transfer(&[0xA1; 32], 1, 2, amount);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: transfer.digest(),
@@ -650,7 +650,7 @@ mod tests {
             .set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
         chain.ledger.set_balance(bob, 0);
 
-        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let transfer = test_transfer(&[0xB1; 32], 1, 2, ATOMIC_UNITS_PER_SUL);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],
             tx_digest: transfer.digest(),
@@ -694,7 +694,7 @@ mod tests {
             .set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
         chain.ledger.set_balance(bob, 0);
 
-        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let transfer = test_transfer(&[0xB2; 32], 1, 2, ATOMIC_UNITS_PER_SUL);
         let genesis_seed = [0xB2; 32];
         let first_challenge = AntiSpamChallenge {
             prev_block_hash: [0; 32],

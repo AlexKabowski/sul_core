@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -5,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::chain_engine::{
-    compute_objective_occupancy_ppm, Block, ChainEngine, StoredBlockInfo, MAX_BLOCK_TXS,
+    block_transaction_ids, compute_objective_occupancy_ppm, Block, ChainEngine, StoredBlockInfo,
+    MAX_BLOCK_TXS,
 };
 use crate::chain_state::HybridChainState;
 use crate::monetary::OCCUPANCY_SCALE;
@@ -127,6 +129,9 @@ impl DiskStore {
         )
     }
 
+    /// Validates canonical history and state, but does not verify actual proof of work.
+    ///
+    /// For PoW verification, use `load_and_verify_engine_snapshot` with a real hasher.
     pub fn load_engine_snapshot(&self) -> Result<ChainEngine, PersistenceError> {
         let engine = self.deserialize_snapshot_raw()?;
         let canonical_blocks = validate_canonical_structure(&engine)?;
@@ -134,6 +139,9 @@ impl DiskStore {
         Ok(engine)
     }
 
+    /// Validates canonical history, state and PoW using the supplied hasher.
+    ///
+    /// Full RandomX verification requires a real RandomX hasher.
     pub fn load_and_verify_engine_snapshot<H: RandomXHasher>(
         &self,
         hasher: &H,
@@ -289,6 +297,12 @@ fn validate_canonical_structure(
             ))
         })?;
 
+        info.block.header.validate_version().map_err(|error| {
+            PersistenceError::SemanticValidation(format!(
+                "invalid header version at canonical index {index}: {error}"
+            ))
+        })?;
+
         let actual_digest = info.block.header.structural_digest();
         if actual_digest != info.hash || info.hash != *hash {
             return Err(PersistenceError::SemanticValidation(format!(
@@ -359,9 +373,20 @@ fn replay_canonical_blocks<H: RandomXHasher>(
         HybridChainState::new(engine.initial_supply_sul, engine.initial_emission_bps);
     let mut prev_header: Option<BlockHeader> = None;
     let mut recent_hashes: Vec<Hash256> = Vec::new();
+    let mut confirmed_tx_ids = HashSet::new();
     let window = ANTI_SPAM_ANCHOR_WINDOW_BLOCKS as usize;
 
     for info in canonical_blocks {
+        let block_ids = block_transaction_ids(&info.block.txs, &confirmed_tx_ids)
+            .map_err(|error| PersistenceError::SemanticValidation(error.to_string()))?;
+        engine
+            .validate_header_consensus(&info.block.header)
+            .map_err(|error| {
+                PersistenceError::SemanticValidation(format!(
+                    "header consensus validation failed at height {}: {error}",
+                    info.block.header.height
+                ))
+            })?;
         info.block
             .header
             .verify_pow(hasher, &engine.genesis_seed)
@@ -390,6 +415,7 @@ fn replay_canonical_blocks<H: RandomXHasher>(
                 ))
             })?;
 
+        confirmed_tx_ids.extend(block_ids);
         prev_header = Some(info.block.header.clone());
         recent_hashes.push(info.hash);
         if recent_hashes.len() > window {
@@ -445,7 +471,9 @@ fn hex_hash(hash: &Hash256) -> String {
 mod tests {
     use super::*;
     use crate::chain_engine::{compute_block_merkle_root, Block, ChainEngine};
-    use crate::params::BLOCKS_PER_QUARTER;
+    use crate::params::{
+        BLOCKS_PER_QUARTER, BLOCK_TIME_SECONDS, DIFFICULTY_RETARGET_WINDOW_BLOCKS,
+    };
     use crate::pow_randomx::{BlockHeader, MockRandomXHasher};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -454,6 +482,174 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn empty_chain(blocks: u64) -> ChainEngine {
+        let seed = [0xD1; 32];
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+        for height in 0..blocks {
+            let header = BlockHeader {
+                version: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
+                height,
+                prev_block_hash: engine.tip_hash().unwrap_or([0; 32]),
+                merkle_root: compute_block_merkle_root(&[], "miner", 0),
+                timestamp: 1_700_000_000 + height * BLOCK_TIME_SECONDS,
+                difficulty_target: engine.expected_next_difficulty_target().unwrap(),
+                nonce: 0,
+            };
+            engine
+                .submit_block(
+                    Block {
+                        header,
+                        reward_recipient: "miner".into(),
+                        txs: Vec::new(),
+                    },
+                    &SnapshotReplayHasher,
+                    "miner",
+                    0,
+                )
+                .unwrap();
+        }
+        engine
+    }
+
+    fn save_with_rewritten_tip(store: &DiskStore, engine: &ChainEngine, replacement: &BlockHeader) {
+        let original = engine.tip_header().unwrap();
+        let old_hash = original.structural_digest();
+        let new_hash = replacement.structural_digest();
+        let mut payload = bincode::serialize(engine).unwrap();
+        let old_header = original.to_bytes();
+        let new_header = replacement.to_bytes();
+        let positions: Vec<_> = payload
+            .windows(old_header.len())
+            .enumerate()
+            .filter_map(|(index, bytes)| (bytes == old_header).then_some(index))
+            .collect();
+        assert_eq!(positions.len(), 1);
+        let start = positions[0];
+        payload[start..start + old_header.len()].copy_from_slice(&new_header);
+        let hash_positions: Vec<_> = payload
+            .windows(old_hash.len())
+            .enumerate()
+            .filter_map(|(index, bytes)| (bytes == old_hash).then_some(index))
+            .collect();
+        assert_eq!(hash_positions.len(), 3);
+        for start in hash_positions {
+            payload[start..start + old_hash.len()].copy_from_slice(&new_hash);
+        }
+        store
+            .write_framed(
+                &store.root.join(SNAPSHOT_FILE),
+                &payload,
+                SNAPSHOT_SCHEMA_VERSION,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_replay_checks_header_history_and_retarget() {
+        let dir = temp_dir("header_history");
+        let store = DiskStore::new(&dir).unwrap();
+        let engine = empty_chain(2);
+        store.save_engine_snapshot(&engine).unwrap();
+        store.load_engine_snapshot().unwrap();
+        store
+            .load_and_verify_engine_snapshot(&SnapshotReplayHasher)
+            .unwrap();
+
+        let parent = engine
+            .header_by_hash(&engine.canonical_hashes()[0])
+            .unwrap();
+        let mut bad_mtp = engine.tip_header().unwrap().clone();
+        bad_mtp.timestamp = parent.timestamp;
+        save_with_rewritten_tip(&store, &engine, &bad_mtp);
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(reason))
+                if reason.contains("median time past")
+        ));
+
+        let mut bad_link = engine.tip_header().unwrap().clone();
+        bad_link.prev_block_hash = [0; 32];
+        save_with_rewritten_tip(&store, &engine, &bad_link);
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(reason))
+                if reason.contains("header consensus validation")
+        ));
+
+        let mut bad_target = engine.tip_header().unwrap().clone();
+        bad_target.difficulty_target = [0x7f; 32];
+        save_with_rewritten_tip(&store, &engine, &bad_target);
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(reason))
+                if reason.contains("difficulty target does not match")
+        ));
+
+        let retarget_chain = empty_chain(DIFFICULTY_RETARGET_WINDOW_BLOCKS + 1);
+        store.save_engine_snapshot(&retarget_chain).unwrap();
+        store.load_engine_snapshot().unwrap();
+        let mut bad_retarget = retarget_chain.tip_header().unwrap().clone();
+        let parent = retarget_chain
+            .header_by_hash(&bad_retarget.prev_block_hash)
+            .unwrap();
+        assert_ne!(bad_retarget.difficulty_target, parent.difficulty_target);
+        bad_retarget.difficulty_target = parent.difficulty_target;
+        save_with_rewritten_tip(&store, &retarget_chain, &bad_retarget);
+        assert!(matches!(
+            store.load_and_verify_engine_snapshot(&SnapshotReplayHasher),
+            Err(PersistenceError::SemanticValidation(reason))
+                if reason.contains("difficulty target does not match")
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_snapshot_verification_rejects_invalid_pow() {
+        let dir = temp_dir("invalid_pow");
+        let store = DiskStore::new(&dir).unwrap();
+        let seed = [0xD2; 32];
+        let hasher = MockRandomXHasher;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+        let mut header = BlockHeader {
+            version: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
+            height: 0,
+            prev_block_hash: [0; 32],
+            merkle_root: compute_block_merkle_root(&[], "miner", 0),
+            timestamp: 1_700_000_000,
+            difficulty_target: [0x7f; 32],
+            nonce: 0,
+        };
+        while header.verify_pow(&hasher, &seed).is_err() {
+            header.nonce += 1;
+        }
+        engine
+            .submit_block(
+                Block {
+                    header: header.clone(),
+                    reward_recipient: "miner".into(),
+                    txs: Vec::new(),
+                },
+                &hasher,
+                "miner",
+                0,
+            )
+            .unwrap();
+        store.save_engine_snapshot(&engine).unwrap();
+        store.load_and_verify_engine_snapshot(&hasher).unwrap();
+
+        while header.verify_pow(&hasher, &seed).is_ok() {
+            header.nonce += 1;
+        }
+        save_with_rewritten_tip(&store, &engine, &header);
+        store.load_engine_snapshot().unwrap();
+        assert!(matches!(
+            store.load_and_verify_engine_snapshot(&hasher),
+            Err(PersistenceError::SemanticValidation(reason))
+                if reason.contains("PoW replay failed") && reason.contains("exceeds")
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

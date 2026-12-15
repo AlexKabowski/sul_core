@@ -68,6 +68,7 @@ pub enum ChainEngineError {
     TooManyTransactions { actual: usize, max: usize },
     MempoolFull { max: usize },
     DuplicateTx(Hash256),
+    DuplicateBlockTx(Hash256),
     DuplicateTransparentAuthorization(Hash256),
     DuplicatePendingKeyImage(Key32),
     InvalidTransactionFields,
@@ -110,6 +111,12 @@ impl fmt::Display for ChainEngineError {
             }
             Self::MempoolFull { max } => write!(f, "mempool is full (limit {max})"),
             Self::DuplicateTx(_) => write!(f, "duplicate transaction in mempool"),
+            Self::DuplicateBlockTx(id) => {
+                write!(
+                    f,
+                    "duplicate transaction in block or its ancestry: {id:02x?}"
+                )
+            }
             Self::DuplicateTransparentAuthorization(_) => {
                 write!(f, "duplicate transparent authorization in mempool")
             }
@@ -226,6 +233,20 @@ pub fn compute_objective_occupancy_ppm(tx_count: usize) -> u128 {
     let max = MAX_BLOCK_TXS as u128;
     let count = tx_count.min(MAX_BLOCK_TXS) as u128;
     (count * OCCUPANCY_SCALE).div_ceil(max)
+}
+
+pub(crate) fn block_transaction_ids(
+    txs: &[HybridTx],
+    confirmed: &HashSet<Hash256>,
+) -> Result<HashSet<Hash256>, ChainEngineError> {
+    let mut seen_in_block = HashSet::with_capacity(txs.len());
+    for tx in txs {
+        let id = hybrid_tx_digest(tx);
+        if !seen_in_block.insert(id) || confirmed.contains(&id) {
+            return Err(ChainEngineError::DuplicateBlockTx(id));
+        }
+    }
+    Ok(seen_in_block)
 }
 
 fn validate_objective_occupancy(
@@ -363,6 +384,7 @@ impl Mempool {
     pub fn insert_tx(
         &mut self,
         tx: HybridTx,
+        chain_id: &[u8; 32],
         recent_block_hashes: &[Hash32],
     ) -> Result<Hash256, ChainEngineError> {
         if self.entries.len() >= self.max_txs {
@@ -389,7 +411,7 @@ impl Mempool {
             return Err(ChainEngineError::InvalidTransactionFields);
         }
         if let HybridTx::Transparent { tx, .. } = &tx {
-            if !tx.verify_authorization() {
+            if !tx.verify_authorization(chain_id) {
                 return Err(ChainEngineError::InvalidTransparentAuthorization);
             }
         }
@@ -407,12 +429,12 @@ impl Mempool {
             return Err(ChainEngineError::DuplicateTx(id));
         }
         if let HybridTx::Transparent { tx: transfer, .. } = &tx {
-            let authorization_id = transfer.authorization_id(&[0; 32]);
+            let authorization_id = transfer.authorization_id(chain_id);
             if self.entries.values().any(|pending| {
                 matches!(
                     pending,
                     HybridTx::Transparent { tx, .. }
-                        if tx.authorization_id(&[0; 32]) == authorization_id
+                        if tx.authorization_id(chain_id) == authorization_id
                 )
             }) {
                 return Err(ChainEngineError::DuplicateTransparentAuthorization(
@@ -490,6 +512,7 @@ impl Mempool {
     pub fn reinsert_orphan_txs<F>(
         &mut self,
         orphan_txs: Vec<HybridTx>,
+        chain_id: &[u8; 32],
         recent_block_hashes: &[Hash32],
         mut is_still_valid: F,
     ) -> usize
@@ -507,7 +530,7 @@ impl Mempool {
             if !is_still_valid(&tx) {
                 continue;
             }
-            if self.insert_tx(tx, recent_block_hashes).is_ok() {
+            if self.insert_tx(tx, chain_id, recent_block_hashes).is_ok() {
                 reinserted += 1;
             }
         }
@@ -685,6 +708,18 @@ impl ChainEngine {
             .contains(&tx.authorization_id(&self.genesis_seed))
     }
 
+    fn canonical_transaction_ids(&self) -> Result<HashSet<Hash256>, ChainEngineError> {
+        let mut ids = HashSet::new();
+        for hash in &self.canonical_hashes {
+            let node = self
+                .nodes
+                .get(hash)
+                .ok_or_else(|| ChainEngineError::ReorgFailed("missing canonical node".into()))?;
+            ids.extend(node.block.txs.iter().map(hybrid_tx_digest));
+        }
+        Ok(ids)
+    }
+
     /// Validates and stores a block without changing the canonical chain state.
     pub fn stage_block<H: RandomXHasher>(
         &mut self,
@@ -828,6 +863,9 @@ impl ChainEngine {
         };
 
         if is_extending_tip {
+            if !block.txs.is_empty() {
+                block_transaction_ids(&block.txs, &self.canonical_transaction_ids()?)?;
+            }
             let parent_header = parent_node.as_ref().map(|n| &n.block.header);
             let recent_hashes = self.recent_block_hashes();
             let report = self.state.apply_hybrid_block(
@@ -898,6 +936,7 @@ impl ChainEngine {
                 .nodes
                 .get(&h)
                 .ok_or_else(|| ChainEngineError::ReorgFailed("broken fork path".into()))?;
+            node.block.header.validate_version()?;
             branch_hashes.push(h);
             cursor = node.parent_hash;
         }
@@ -911,6 +950,7 @@ impl ChainEngine {
         let mut last_report: Option<HybridBlockReport> = None;
         let mut prev_header_opt: Option<BlockHeader> = None;
         let mut recent_hashes = Vec::new();
+        let mut confirmed_tx_ids = HashSet::new();
         for h in &branch_hashes {
             let node = self
                 .nodes
@@ -922,6 +962,14 @@ impl ChainEngine {
                 self.canonical_hashes = canon_backup;
                 return Err(err);
             }
+            let block_ids = match block_transaction_ids(&node.block.txs, &confirmed_tx_ids) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    self.state = state_backup;
+                    self.canonical_hashes = canon_backup;
+                    return Err(err);
+                }
+            };
 
             match self.state.apply_hybrid_block(
                 prev_header_opt.as_ref(),
@@ -934,6 +982,7 @@ impl ChainEngine {
                 node.occupancy_ppm,
             ) {
                 Ok(rep) => {
+                    confirmed_tx_ids.extend(block_ids);
                     prev_header_opt = Some(node.block.header.clone());
                     last_report = Some(rep);
                     recent_hashes.push(*h);
@@ -955,15 +1004,6 @@ impl ChainEngine {
         self.mempool.prune_stale_anchors(&recent);
 
         let new_canon_set: HashSet<Hash256> = self.canonical_hashes.iter().copied().collect();
-        let mut new_canon_tx_ids = HashSet::new();
-        for h in &self.canonical_hashes {
-            if let Some(node) = self.nodes.get(h) {
-                for tx in &node.block.txs {
-                    new_canon_tx_ids.insert(hybrid_tx_digest(tx));
-                }
-            }
-        }
-
         let mut orphan_txs = Vec::new();
         for old_hash in &canon_backup {
             if new_canon_set.contains(old_hash) {
@@ -972,7 +1012,7 @@ impl ChainEngine {
             if let Some(node) = self.nodes.get(old_hash) {
                 for tx in &node.block.txs {
                     let tx_id = hybrid_tx_digest(tx);
-                    if !new_canon_tx_ids.contains(&tx_id) {
+                    if !confirmed_tx_ids.contains(&tx_id) {
                         orphan_txs.push(tx.clone());
                     }
                 }
@@ -982,7 +1022,7 @@ impl ChainEngine {
         let state_ref = &self.state;
         let genesis_seed = self.genesis_seed;
         self.mempool
-            .reinsert_orphan_txs(orphan_txs, &recent, |tx| match tx {
+            .reinsert_orphan_txs(orphan_txs, &self.genesis_seed, &recent, |tx| match tx {
                 HybridTx::Transparent { tx, challenge, .. } => {
                     if state_ref
                         .consumed_transparent_authorizations
@@ -1011,14 +1051,11 @@ impl ChainEngine {
         last_report.ok_or_else(|| ChainEngineError::ReorgFailed("empty branch".into()))
     }
 
-    fn validate_header_consensus(&self, header: &BlockHeader) -> Result<(), ChainEngineError> {
-        if header.version != crate::pow_randomx::BLOCK_HEADER_VERSION_V1 {
-            return Err(ConsensusError::UnsupportedHeaderVersion {
-                expected: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
-                actual: header.version,
-            }
-            .into());
-        }
+    pub(crate) fn validate_header_consensus(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<(), ChainEngineError> {
+        header.validate_version()?;
 
         if header.height == 0 {
             let hash = header.structural_digest();
@@ -1121,9 +1158,9 @@ mod tests {
 
     #[test]
     fn merkle_root_distinguishes_unambiguous_odd_leaf_counts() {
-        let tx_a = make_tx(1, 2, 1, [0x11; 32], OCCUPANCY_SCALE);
-        let tx_b = make_tx(2, 3, 2, [0x11; 32], OCCUPANCY_SCALE);
-        let tx_c = make_tx(3, 4, 3, [0x11; 32], OCCUPANCY_SCALE);
+        let tx_a = make_tx(&[0; 32], 1, 2, 1, [0x11; 32], OCCUPANCY_SCALE);
+        let tx_b = make_tx(&[0; 32], 2, 3, 2, [0x11; 32], OCCUPANCY_SCALE);
+        let tx_c = make_tx(&[0; 32], 3, 4, 3, [0x11; 32], OCCUPANCY_SCALE);
         let three = vec![tx_a, tx_b, tx_c.clone()];
         let four = vec![three[0].clone(), three[1].clone(), tx_c.clone(), tx_c];
 
@@ -1195,6 +1232,7 @@ mod tests {
     }
 
     fn make_tx(
+        chain_id: &[u8; 32],
         from: u64,
         to: u64,
         amount_sul: u128,
@@ -1202,7 +1240,7 @@ mod tests {
         occ: u128,
     ) -> HybridTx {
         let amount = amount_sul * ATOMIC_UNITS_PER_SUL;
-        let tx = test_transfer(from, to, amount);
+        let tx = test_transfer(chain_id, from, to, amount);
         let ch = AntiSpamChallenge {
             prev_block_hash,
             tx_digest: tx.digest(),
@@ -1215,6 +1253,274 @@ mod tests {
             challenge: ch,
             nonce,
         }
+    }
+
+    fn block_with_txs(
+        seed: &Hash256,
+        height: u64,
+        parent: Hash256,
+        timestamp: u64,
+        miner: &str,
+        txs: Vec<HybridTx>,
+    ) -> Block {
+        let occupancy = compute_objective_occupancy_ppm(txs.len());
+        let (header, _) = mine_valid_header(
+            &MockRandomXHasher,
+            seed,
+            height,
+            parent,
+            compute_block_merkle_root(&txs, miner, occupancy),
+            timestamp,
+            [0xFF; 32],
+        );
+        Block {
+            header,
+            reward_recipient: miner.into(),
+            txs,
+        }
+    }
+
+    fn submit_test_block(engine: &mut ChainEngine, block: Block) -> Hash256 {
+        let hash = block.header.structural_digest();
+        let occupancy = compute_objective_occupancy_ppm(block.txs.len());
+        let miner = block.reward_recipient.clone();
+        engine
+            .submit_block(block, &MockRandomXHasher, miner, occupancy)
+            .unwrap();
+        hash
+    }
+
+    #[test]
+    fn rejects_identical_transactions_within_block() {
+        let seed = [0xC1; 32];
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, &sender, vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let tx = make_tx(&seed, 1, 2, 1, genesis_hash, OCCUPANCY_SCALE);
+        let id = hybrid_tx_digest(&tx);
+        let block = block_with_txs(
+            &seed,
+            1,
+            genesis_hash,
+            1_700_000_120,
+            &receiver,
+            vec![tx.clone(), tx],
+        );
+        let before = engine.state.clone();
+
+        assert_eq!(
+            engine
+                .submit_block(
+                    block,
+                    &MockRandomXHasher,
+                    receiver,
+                    compute_objective_occupancy_ppm(2)
+                )
+                .unwrap_err(),
+            ChainEngineError::DuplicateBlockTx(id)
+        );
+        assert_eq!(engine.tip_hash(), Some(genesis_hash));
+        assert_eq!(engine.state.ledger.balances, before.ledger.balances);
+        assert_eq!(engine.state.monetary, before.monetary);
+    }
+
+    #[test]
+    fn rejects_previously_confirmed_transaction_after_deserialization() {
+        let seed = [0xC2; 32];
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, &sender, vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let tx = make_tx(&seed, 1, 2, 1, genesis_hash, OCCUPANCY_SCALE);
+        let id = hybrid_tx_digest(&tx);
+        let first = block_with_txs(
+            &seed,
+            1,
+            genesis_hash,
+            1_700_000_120,
+            &receiver,
+            vec![tx.clone()],
+        );
+        let first_hash = submit_test_block(&mut engine, first);
+        let mut restored: ChainEngine =
+            bincode::deserialize(&bincode::serialize(&engine).unwrap()).unwrap();
+        let before = restored.state.clone();
+        let repeated = block_with_txs(&seed, 2, first_hash, 1_700_000_240, &receiver, vec![tx]);
+
+        assert_eq!(
+            restored
+                .submit_block(
+                    repeated,
+                    &MockRandomXHasher,
+                    receiver,
+                    compute_objective_occupancy_ppm(1)
+                )
+                .unwrap_err(),
+            ChainEngineError::DuplicateBlockTx(id)
+        );
+        assert_eq!(restored.tip_hash(), Some(first_hash));
+        assert_eq!(restored.state.ledger.balances, before.ledger.balances);
+        assert_eq!(restored.state.monetary, before.monetary);
+    }
+
+    #[test]
+    fn reorg_rejects_duplicate_ancestor_or_branch_transactions_atomically() {
+        let seed = [0xC3; 32];
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, &sender, vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let confirmed_tx = make_tx(&seed, 1, 2, 1, genesis_hash, OCCUPANCY_SCALE);
+        let first = block_with_txs(
+            &seed,
+            1,
+            genesis_hash,
+            1_700_000_120,
+            &receiver,
+            vec![confirmed_tx.clone()],
+        );
+        let fork_point = submit_test_block(&mut engine, first);
+        let canonical = block_with_txs(&seed, 2, fork_point, 1_700_000_240, "miner", vec![]);
+        let canonical_tip = submit_test_block(&mut engine, canonical);
+
+        let new_tx = make_tx(&seed, 1, 2, 1, fork_point, OCCUPANCY_SCALE);
+        for (txs, tip_txs) in [
+            (vec![confirmed_tx.clone()], vec![]),
+            (vec![new_tx.clone(), new_tx.clone()], vec![]),
+            (vec![new_tx.clone()], vec![new_tx.clone()]),
+        ] {
+            let mut candidate = engine.clone();
+            let expected_id = hybrid_tx_digest(&txs[0]);
+            let fork = block_with_txs(&seed, 2, fork_point, 1_700_000_241, "miner", txs);
+            let fork_occ = compute_objective_occupancy_ppm(fork.txs.len());
+            let fork_hash = candidate
+                .stage_block(fork, &MockRandomXHasher, fork_occ)
+                .unwrap();
+            let tip = block_with_txs(&seed, 3, fork_hash, 1_700_000_361, "miner", tip_txs);
+            let tip_occ = compute_objective_occupancy_ppm(tip.txs.len());
+            let tip_hash = candidate
+                .stage_block(tip, &MockRandomXHasher, tip_occ)
+                .unwrap();
+            let before = candidate.state.clone();
+            let hashes_before = candidate.canonical_hashes().to_vec();
+            let mempool_before = candidate.mempool.pending_tx_ids().collect::<Vec<_>>();
+
+            assert_eq!(
+                candidate
+                    .activate_chain(tip_hash, &MockRandomXHasher)
+                    .unwrap_err(),
+                ChainEngineError::DuplicateBlockTx(expected_id)
+            );
+            assert_eq!(candidate.tip_hash(), Some(canonical_tip));
+            assert_eq!(candidate.canonical_hashes(), hashes_before);
+            assert_eq!(candidate.state.ledger.balances, before.ledger.balances);
+            assert_eq!(candidate.state.monetary, before.monetary);
+            assert_eq!(
+                candidate.state.consumed_transparent_authorizations,
+                before.consumed_transparent_authorizations
+            );
+            assert_eq!(
+                candidate.mempool.pending_tx_ids().collect::<Vec<_>>(),
+                mempool_before
+            );
+        }
+    }
+
+    #[test]
+    fn reorg_may_include_transaction_only_in_displaced_branch() {
+        let seed = [0xC4; 32];
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, &sender, vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let first = block_with_txs(&seed, 1, genesis_hash, 1_700_000_120, &receiver, vec![]);
+        let first_hash = submit_test_block(&mut engine, first);
+        let tx = make_tx(&seed, 1, 2, 1, genesis_hash, OCCUPANCY_SCALE);
+        let canonical = block_with_txs(
+            &seed,
+            2,
+            first_hash,
+            1_700_000_240,
+            &receiver,
+            vec![tx.clone()],
+        );
+        submit_test_block(&mut engine, canonical);
+        let fork = block_with_txs(&seed, 1, genesis_hash, 1_700_000_121, &receiver, vec![tx]);
+        let fork_hash = engine
+            .stage_block(fork, &MockRandomXHasher, compute_objective_occupancy_ppm(1))
+            .unwrap();
+        let fork_second = block_with_txs(&seed, 2, fork_hash, 1_700_000_241, "miner", vec![]);
+        let fork_second_hash = engine
+            .stage_block(fork_second, &MockRandomXHasher, 0)
+            .unwrap();
+        let fork_tip = block_with_txs(&seed, 3, fork_second_hash, 1_700_000_361, "miner", vec![]);
+        let fork_tip_hash = engine.stage_block(fork_tip, &MockRandomXHasher, 0).unwrap();
+
+        engine
+            .activate_chain(fork_tip_hash, &MockRandomXHasher)
+            .unwrap();
+        assert_eq!(engine.tip_hash(), Some(fork_tip_hash));
+        assert!(engine.mempool.is_empty());
+    }
+
+    #[test]
+    fn snapshot_load_rejects_duplicate_transactions() {
+        let seed = [0xC5; 32];
+        let mut engine = ChainEngine::new(seed, 100_000_000_000, 125);
+        let sender = test_account(1);
+        let receiver = test_account(2);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, &sender, vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let tx = make_tx(&seed, 1, 2, 1, genesis_hash, OCCUPANCY_SCALE);
+        let first = block_with_txs(
+            &seed,
+            1,
+            genesis_hash,
+            1_700_000_120,
+            &receiver,
+            vec![tx.clone()],
+        );
+        let first_hash = submit_test_block(&mut engine, first);
+        let duplicate = block_with_txs(&seed, 2, first_hash, 1_700_000_240, &receiver, vec![tx]);
+        let directory = std::env::temp_dir().join(format!(
+            "sul_duplicate_snapshot_{}_{}",
+            std::process::id(),
+            u64::from_le_bytes(seed[..8].try_into().unwrap())
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let store = crate::persistence::DiskStore::new(&directory).unwrap();
+        store.save_engine_snapshot(&engine).unwrap();
+        let mut restored = store.load_engine_snapshot().unwrap();
+        assert!(matches!(
+            restored.submit_block(
+                duplicate.clone(),
+                &MockRandomXHasher,
+                &receiver,
+                compute_objective_occupancy_ppm(1)
+            ),
+            Err(ChainEngineError::DuplicateBlockTx(_))
+        ));
+
+        let duplicate_hash = engine
+            .stage_block(
+                duplicate,
+                &MockRandomXHasher,
+                compute_objective_occupancy_ppm(1),
+            )
+            .unwrap();
+        engine.canonical_hashes.push(duplicate_hash);
+        store.save_engine_snapshot(&engine).unwrap();
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(crate::persistence::PersistenceError::SemanticValidation(reason))
+                if reason.contains("duplicate transaction")
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1469,7 +1775,7 @@ mod tests {
         let tip_before = engine.tip_hash();
         assert_eq!(tip_before, Some(canonical_hash));
 
-        let bad_tx = make_tx(90, 91, 1_000, genesis_hash, tx_occ);
+        let bad_tx = make_tx(&genesis, 90, 91, 1_000, genesis_hash, tx_occ);
         let bad_merkle =
             compute_block_merkle_root(std::slice::from_ref(&bad_tx), "miner_bad_fork", tx_occ);
         let (bad_header, bad_hash) = mine_valid_header(
@@ -1572,7 +1878,7 @@ mod tests {
     #[test]
     fn hybrid_tx_digest_commits_to_antispam_challenge_fields() {
         let tx = HybridTx::Transparent {
-            tx: test_transfer(1, 2, 1),
+            tx: test_transfer(&[0; 32], 1, 2, 1),
             challenge: AntiSpamChallenge {
                 prev_block_hash: [1; 32],
                 tx_digest: [2; 32],
@@ -1668,7 +1974,7 @@ mod tests {
     #[test]
     fn mempool_rejects_duplicate_tx_and_tracks_key_images() {
         let mut mempool = Mempool::new(2);
-        let transfer = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let transfer = test_transfer(crate::ledger::test_chain_id(), 1, 2, ATOMIC_UNITS_PER_SUL);
         let challenge = AntiSpamChallenge {
             prev_block_hash: [0x11; 32],
             tx_digest: transfer.digest(),
@@ -1693,9 +1999,11 @@ mod tests {
             other => other,
         };
 
-        mempool.insert_tx(tx.clone(), &[]).unwrap();
+        mempool
+            .insert_tx(tx.clone(), crate::ledger::test_chain_id(), &[])
+            .unwrap();
         assert!(matches!(
-            mempool.insert_tx(tx.clone(), &[]),
+            mempool.insert_tx(tx.clone(), crate::ledger::test_chain_id(), &[]),
             Err(ChainEngineError::DuplicateTx(_))
         ));
         let HybridTx::Transparent {
@@ -1713,7 +2021,7 @@ mod tests {
             challenge,
         };
         assert!(matches!(
-            mempool.insert_tx(changed_stamp, &[]),
+            mempool.insert_tx(changed_stamp, crate::ledger::test_chain_id(), &[]),
             Err(ChainEngineError::DuplicateTransparentAuthorization(_))
         ));
     }
@@ -1769,7 +2077,7 @@ mod tests {
             .unwrap();
         let bob_before_reorg = engine.state.ledger.balance_of(&bob);
         assert!(bob_before_reorg > 0);
-        let transfer = test_transfer(1, 2, transfer_amount_atomic);
+        let transfer = test_transfer(&seed, 1, 2, transfer_amount_atomic);
         let challenge = AntiSpamChallenge {
             prev_block_hash: pre_hash,
             tx_digest: transfer.digest(),
@@ -1900,7 +2208,7 @@ mod tests {
         let state_before = engine.state.clone();
 
         // The competing branch contains a transfer that exceeds the sender's balance.
-        let overdraw_tx = make_tx(1, 2, 500, gen_hash, OCCUPANCY_SCALE);
+        let overdraw_tx = make_tx(&genesis, 1, 2, 500, gen_hash, OCCUPANCY_SCALE);
         let fork_merkle =
             compute_block_merkle_root(std::slice::from_ref(&overdraw_tx), "miner_f1", tx_occ);
         let (fork_1_hdr, fork_1_hash) = mine_valid_header(
@@ -1975,9 +2283,12 @@ mod tests {
             )
             .unwrap();
 
-        let stale_tx = make_tx(1, 2, 1, gen_hash, occ);
+        let stale_tx = make_tx(&seed, 1, 2, 1, gen_hash, occ);
         let recent = engine.recent_block_hashes();
-        engine.mempool.insert_tx(stale_tx, &recent).unwrap();
+        engine
+            .mempool
+            .insert_tx(stale_tx, &engine.genesis_seed, &recent)
+            .unwrap();
         assert_eq!(engine.mempool.len(), 1);
 
         let mut prev_hash = gen_hash;
@@ -1992,16 +2303,18 @@ mod tests {
 
         assert_eq!(engine.mempool.len(), 0);
         let updated_recent = engine.recent_block_hashes();
-        let expired_retry = make_tx(1, 2, 1, gen_hash, occ);
+        let expired_retry = make_tx(&seed, 1, 2, 1, gen_hash, occ);
         assert!(matches!(
-            engine.mempool.insert_tx(expired_retry, &updated_recent),
+            engine
+                .mempool
+                .insert_tx(expired_retry, &engine.genesis_seed, &updated_recent),
             Err(ChainEngineError::InvalidAnchorWindow)
         ));
 
-        let reorg_stale_tx = make_tx(1, 2, 1, prev_hash, occ);
+        let reorg_stale_tx = make_tx(&seed, 1, 2, 1, prev_hash, occ);
         engine
             .mempool
-            .insert_tx(reorg_stale_tx, &updated_recent)
+            .insert_tx(reorg_stale_tx, &engine.genesis_seed, &updated_recent)
             .unwrap();
         assert_eq!(engine.mempool.len(), 1);
 
@@ -2065,6 +2378,77 @@ mod tests {
                 }
             ))
         ));
+
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, "miner", vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        for version in [0, 2, u32::MAX] {
+            let mut child = block_with_txs(&seed, 1, genesis_hash, 1_700_000_120, "miner", vec![]);
+            child.header.version = version;
+            let expected = ChainEngineError::Consensus(ConsensusError::UnsupportedHeaderVersion {
+                expected: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
+                actual: version,
+            });
+            assert_eq!(
+                engine
+                    .submit_block(child.clone(), &hasher, "miner", occ)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                engine.stage_block(child, &hasher, occ).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn reorg_and_snapshot_reject_stored_unsupported_header_version() {
+        let seed = [0x67; 32];
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+        let genesis = block_with_txs(&seed, 0, [0; 32], 1_700_000_000, "miner", vec![]);
+        let genesis_hash = submit_test_block(&mut engine, genesis);
+        let child = block_with_txs(&seed, 1, genesis_hash, 1_700_000_120, "miner", vec![]);
+        let staged_hash = engine.stage_block(child, &MockRandomXHasher, 0).unwrap();
+        let mut node = engine.nodes.remove(&staged_hash).unwrap();
+        node.block.header.version = 2;
+        node.hash = node.block.header.structural_digest();
+        let invalid_hash = node.hash;
+        engine.nodes.insert(invalid_hash, node);
+        let before = engine.state.clone();
+        let canonical_before = engine.canonical_hashes.clone();
+
+        assert_eq!(
+            engine
+                .activate_chain(invalid_hash, &MockRandomXHasher)
+                .unwrap_err(),
+            ChainEngineError::Consensus(ConsensusError::UnsupportedHeaderVersion {
+                expected: crate::pow_randomx::BLOCK_HEADER_VERSION_V1,
+                actual: 2,
+            })
+        );
+        assert_eq!(engine.canonical_hashes, canonical_before);
+        assert_eq!(engine.state.ledger.balances, before.ledger.balances);
+        assert_eq!(engine.state.monetary, before.monetary);
+
+        let directory = std::env::temp_dir().join(format!(
+            "sul_invalid_header_snapshot_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let store = crate::persistence::DiskStore::new(&directory).unwrap();
+        engine.canonical_hashes.push(invalid_hash);
+        store.save_engine_snapshot(&engine).unwrap();
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(crate::persistence::PersistenceError::SemanticValidation(reason))
+                if reason.contains("unsupported block header version")
+        ));
+        assert!(matches!(
+            store.load_and_verify_engine_snapshot(&MockRandomXHasher),
+            Err(crate::persistence::PersistenceError::SemanticValidation(reason))
+                if reason.contains("unsupported block header version")
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2104,8 +2488,8 @@ mod tests {
 
         let initial_sender_balance = engine.state.ledger.balance_of(&sender);
         // The canonical block includes transactions of different amounts from the genesis miner.
-        let valid_orphan_tx = make_tx(1, 2, 10, gen_hash, OCCUPANCY_SCALE);
-        let overdraw_orphan_tx = make_tx(1, 2, 900, gen_hash, OCCUPANCY_SCALE);
+        let valid_orphan_tx = make_tx(&seed, 1, 2, 10, gen_hash, OCCUPANCY_SCALE);
+        let overdraw_orphan_tx = make_tx(&seed, 1, 2, 900, gen_hash, OCCUPANCY_SCALE);
         let canon_1_txs = vec![valid_orphan_tx.clone(), overdraw_orphan_tx];
         let canon_1_mr = compute_block_merkle_root(&canon_1_txs, &valid_receiver, two_tx_occ);
         let (canon_1_hdr, canon_1_hash) = mine_valid_header(
@@ -2134,7 +2518,7 @@ mod tests {
 
         // Spend down the genesis miner's balance so only the smaller orphan remains affordable.
         let drain_amount_sul = initial_sender_balance / ATOMIC_UNITS_PER_SUL - 100;
-        let drain_tx = make_tx(1, 2, drain_amount_sul, gen_hash, OCCUPANCY_SCALE);
+        let drain_tx = make_tx(&seed, 1, 2, drain_amount_sul, gen_hash, OCCUPANCY_SCALE);
         let fork_1_txs = vec![drain_tx];
 
         // The competing branch must add a second block to exceed canonical chainwork.

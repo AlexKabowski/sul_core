@@ -27,6 +27,7 @@ pub struct TransferTx {
 impl TransferTx {
     pub fn signed(
         secret_key: &SigningKey,
+        chain_id: &[u8; 32],
         to: AccountId,
         amount_atomic: u128,
     ) -> Result<Self, LedgerError> {
@@ -48,7 +49,7 @@ impl TransferTx {
                 response: [0; 32],
             },
         };
-        tx.signature = sign_transfer(secret, tx.digest());
+        tx.signature = sign_transfer(secret, chain_id, tx.digest());
         Ok(tx)
     }
 
@@ -73,7 +74,7 @@ impl TransferTx {
         *hasher.finalize().as_bytes()
     }
 
-    pub fn verify_authorization(&self) -> bool {
+    pub fn verify_authorization(&self, chain_id: &[u8; 32]) -> bool {
         let Some(public_key) = parse_account_id(&self.from) else {
             return false;
         };
@@ -91,7 +92,7 @@ impl TransferTx {
         {
             return false;
         }
-        let challenge = transfer_challenge(self.digest(), &self.signature.nonce);
+        let challenge = transfer_challenge(chain_id, self.digest(), &self.signature.nonce);
         response * RISTRETTO_BASEPOINT_POINT == nonce + challenge * public_key
     }
 }
@@ -121,19 +122,20 @@ pub fn parse_signing_key(value: &str) -> Result<SigningKey, LedgerError> {
     Ok(key)
 }
 
-fn sign_transfer(secret: Scalar, message: [u8; 32]) -> TransferSignature {
+fn sign_transfer(secret: Scalar, chain_id: &[u8; 32], message: [u8; 32]) -> TransferSignature {
     let nonce = Scalar::random(&mut OsRng);
     let nonce_point = (nonce * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
-    let challenge = transfer_challenge(message, &nonce_point);
+    let challenge = transfer_challenge(chain_id, message, &nonce_point);
     TransferSignature {
         nonce: nonce_point,
         response: (nonce + challenge * secret).to_bytes(),
     }
 }
 
-fn transfer_challenge(message: [u8; 32], nonce: &[u8; 32]) -> Scalar {
+fn transfer_challenge(chain_id: &[u8; 32], message: [u8; 32], nonce: &[u8; 32]) -> Scalar {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"SUL_TRANSPARENT_SCHNORR_V1");
+    hasher.update(b"SUL_TRANSPARENT_SCHNORR_V2");
+    hasher.update(chain_id);
     hasher.update(&message);
     hasher.update(nonce);
     let mut wide = [0; 64];
@@ -236,9 +238,10 @@ impl Ledger {
     pub fn apply_transfer(
         &mut self,
         tx: &TransferTx,
+        chain_id: &[u8; 32],
         discount_atomic: u128,
     ) -> Result<(), LedgerError> {
-        if !tx.verify_authorization() {
+        if !tx.verify_authorization(chain_id) {
             return Err(LedgerError::InvalidAuthorization);
         }
         if tx.amount_atomic == 0 {
@@ -289,6 +292,7 @@ impl Ledger {
     pub fn apply_block(
         &mut self,
         state: &mut MonetaryState,
+        chain_id: &[u8; 32],
         txs: &[TransferTx],
         miner_id: impl Into<String>,
         occupancy_ppm: u128,
@@ -305,7 +309,7 @@ impl Ledger {
 
         for tx in txs {
             let discount = MonetaryState::calculate_tx_discount(tx.amount_atomic, occupancy_ppm);
-            if let Err(err) = self.apply_transfer(tx, discount) {
+            if let Err(err) = self.apply_transfer(tx, chain_id, discount) {
                 self.balances = ledger_snapshot;
                 *state = state_snapshot;
                 return Err(err);
@@ -355,9 +359,25 @@ pub(crate) fn test_account(index: u64) -> AccountId {
 }
 
 #[cfg(test)]
-pub(crate) fn test_transfer(from: u64, to: u64, amount_atomic: u128) -> TransferTx {
-    TransferTx::signed(&test_signing_key(from), test_account(to), amount_atomic)
-        .expect("test transfer is valid")
+pub(crate) fn test_chain_id() -> &'static [u8; 32] {
+    static CHAIN_ID: [u8; 32] = [0xC7; 32];
+    &CHAIN_ID
+}
+
+#[cfg(test)]
+pub(crate) fn test_transfer(
+    chain_id: &[u8; 32],
+    from: u64,
+    to: u64,
+    amount_atomic: u128,
+) -> TransferTx {
+    TransferTx::signed(
+        &test_signing_key(from),
+        chain_id,
+        test_account(to),
+        amount_atomic,
+    )
+    .expect("test transfer is valid")
 }
 
 #[cfg(test)]
@@ -376,10 +396,10 @@ mod tests {
 
         let amount = 100 * ATOMIC_UNITS_PER_SUL;
         let expected_discount = MonetaryState::calculate_tx_discount(amount, 500_000);
-        let txs = vec![test_transfer(1, 2, amount)];
+        let txs = vec![test_transfer(test_chain_id(), 1, 2, amount)];
 
         let summary = ledger
-            .apply_block(&mut state, &txs, "miner_1", 500_000)
+            .apply_block(&mut state, test_chain_id(), &txs, "miner_1", 500_000)
             .expect("block should be valid");
 
         assert_eq!(
@@ -404,10 +424,15 @@ mod tests {
         ledger.set_balance(alice.clone(), 10 * ATOMIC_UNITS_PER_SUL);
         ledger.set_balance(bob.clone(), 0);
 
-        let txs = vec![test_transfer(1, 2, 50 * ATOMIC_UNITS_PER_SUL)];
+        let txs = vec![test_transfer(
+            test_chain_id(),
+            1,
+            2,
+            50 * ATOMIC_UNITS_PER_SUL,
+        )];
 
         let err = ledger
-            .apply_block(&mut state, &txs, "miner_1", 200_000)
+            .apply_block(&mut state, test_chain_id(), &txs, "miner_1", 200_000)
             .unwrap_err();
 
         assert!(matches!(err, LedgerError::InsufficientBalance { .. }));
@@ -423,10 +448,10 @@ mod tests {
         let bob = test_account(2);
         ledger.set_balance(alice.clone(), 10);
         ledger.set_balance(bob.clone(), u128::MAX);
-        let tx = test_transfer(1, 2, 1);
+        let tx = test_transfer(test_chain_id(), 1, 2, 1);
 
         assert!(matches!(
-            ledger.apply_transfer(&tx, 0),
+            ledger.apply_transfer(&tx, test_chain_id(), 0),
             Err(LedgerError::ArithmeticOverflow)
         ));
         assert_eq!(ledger.balance_of(&alice), 10);
@@ -444,10 +469,10 @@ mod tests {
         ledger.set_balance(alice.clone(), 100 * ATOMIC_UNITS_PER_SUL);
         ledger.set_balance(bob.clone(), 0);
 
-        let txs = [test_transfer(1, 2, ATOMIC_UNITS_PER_SUL)];
+        let txs = [test_transfer(test_chain_id(), 1, 2, ATOMIC_UNITS_PER_SUL)];
 
         assert_eq!(
-            ledger.apply_block(&mut state, &txs, "miner", 0),
+            ledger.apply_block(&mut state, test_chain_id(), &txs, "miner", 0),
             Err(LedgerError::ArithmeticOverflow)
         );
         assert_eq!(ledger.balance_of(&alice), 100 * ATOMIC_UNITS_PER_SUL);
@@ -464,13 +489,29 @@ mod tests {
         ledger.set_balance(alice.clone(), 100 * ATOMIC_UNITS_PER_SUL);
         ledger.set_balance(bob, 0);
         let before = ledger.balances.clone();
-        let mut tx = test_transfer(1, 2, ATOMIC_UNITS_PER_SUL);
+        let mut tx = test_transfer(test_chain_id(), 1, 2, ATOMIC_UNITS_PER_SUL);
         tx.signature.response[0] ^= 1;
 
         assert_eq!(
-            ledger.apply_transfer(&tx, 0),
+            ledger.apply_transfer(&tx, test_chain_id(), 0),
             Err(LedgerError::InvalidAuthorization)
         );
         assert_eq!(ledger.balances, before);
+    }
+
+    #[test]
+    fn transfer_authorization_is_bound_to_chain_id() {
+        let chain_a = [0xA1; 32];
+        let chain_b = [0xB2; 32];
+        let tx = TransferTx::signed(
+            &test_signing_key(1),
+            &chain_a,
+            test_account(2),
+            ATOMIC_UNITS_PER_SUL,
+        )
+        .unwrap();
+
+        assert!(tx.verify_authorization(&chain_a));
+        assert!(!tx.verify_authorization(&chain_b));
     }
 }
