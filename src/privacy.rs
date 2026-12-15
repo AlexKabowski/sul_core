@@ -874,6 +874,7 @@ fn verify_lsag(input: &RingCtInput, message: &Key32, signature: &RingSignature) 
 /// Builds a confidential transaction.
 /// Each LSAG seed is combined with fresh operating-system entropy.
 /// The discount must equal the consensus maximum, regardless of output values.
+#[allow(clippy::too_many_arguments)]
 pub fn build_confidential_tx(
     inputs: Vec<RingCtInput>,
     input_blindings: &[u128],
@@ -1178,7 +1179,7 @@ mod tests {
             &[0, 0],
             &[(wallet.public_address(), 20, [0x22; 32], 0)],
             &[signer_index, signer_index],
-            &[signer_priv.clone(), signer_priv],
+            &[signer_priv, signer_priv],
             &[[0x23; 32], [0x24; 32]],
             discount,
         )

@@ -119,6 +119,7 @@ impl HybridChainState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_hybrid_block<H: RandomXHasher>(
         &mut self,
         parent: Option<&BlockHeader>,

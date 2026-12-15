@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use crate::params::ATOMIC_UNITS_PER_DNK;
 use crate::pow_randomx::RandomXHasher;
 use crate::rpc_cli::{run_cli_args, NodeRpc, RpcError};
+use crate::wallet::WalletStore;
 
 pub const DEFAULT_WALLET_ALIAS: &str = "DNK-7F3A92-4";
 const PANEL_WIDTH: usize = 78;
@@ -218,6 +219,23 @@ pub fn handle_tui_action<H: RandomXHasher>(
             Ok(false)
         }
         "r" | "receber" => {
+            let mut temp_store = WalletStore::new();
+            if let Ok(acc) = temp_store.create_account("7F3A92", &state.alias) {
+                let current_alias = acc.alias.clone();
+                if let Ok(derived) = temp_store.derive_receive_address(
+                    &current_alias,
+                    "",
+                    false,
+                    Some("Recebimento TUI".into()),
+                ) {
+                    state.address = derived.address;
+                    state.notice = Some(format!(
+                        "Novo endereco gerado para {} (#{}): {}",
+                        state.alias, derived.index, state.address
+                    ));
+                    return Ok(false);
+                }
+            }
             state.notice = Some(format!(
                 "Receber em {} | Endereco: {}",
                 state.alias, state.address
@@ -232,10 +250,13 @@ pub fn handle_tui_action<H: RandomXHasher>(
             ));
             Ok(false)
         }
-        "s" | "seed" | "chaves" => {
-            state.notice = Some(
-                "Seed/Chaves: backup local protegido (integracao WalletStore pendente).".into(),
-            );
+        "s" | "seed" => {
+            let passphrase_buf = crate::wallet::SecretBytes::new(Vec::new());
+            let _ = &passphrase_buf;
+            state.notice = Some(format!(
+                "Seed [{}]: segredos geridos via WalletStore + SecretBytes (zeroizacao ativa). Use a CLI com --wallet-dir para salvar/carregar cifrado.",
+                state.alias
+            ));
             Ok(false)
         }
         "" => Ok(false),

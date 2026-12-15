@@ -338,6 +338,12 @@ impl Ledger {
     }
 }
 
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_signing_key(index: u64) -> SigningKey {
     Scalar::from(index).to_bytes()

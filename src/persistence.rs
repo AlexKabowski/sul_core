@@ -232,8 +232,16 @@ impl DiskStore {
         if frame.len() < HEADER_SIZE + CHECKSUM_SIZE || &frame[..8] != FILE_MAGIC {
             return Err(PersistenceError::InvalidFile);
         }
-        let version = u32::from_le_bytes(frame[8..12].try_into().expect("fixed version size"));
-        let payload_len = u64::from_le_bytes(frame[12..20].try_into().expect("fixed length size"));
+        let version = u32::from_le_bytes(
+            frame[8..12]
+                .try_into()
+                .map_err(|_| PersistenceError::InvalidFile)?,
+        );
+        let payload_len = u64::from_le_bytes(
+            frame[12..20]
+                .try_into()
+                .map_err(|_| PersistenceError::InvalidFile)?,
+        );
         let payload_len =
             usize::try_from(payload_len).map_err(|_| PersistenceError::InvalidFile)?;
         let expected_len = HEADER_SIZE
@@ -247,7 +255,7 @@ impl DiskStore {
         let checksum_start = HEADER_SIZE + payload_len;
         let expected: Hash256 = frame[checksum_start..]
             .try_into()
-            .expect("fixed checksum size");
+            .map_err(|_| PersistenceError::InvalidFile)?;
         let actual = *blake3::hash(&frame[..checksum_start]).as_bytes();
         if expected != actual {
             return Err(PersistenceError::CorruptedChecksum { expected, actual });
@@ -421,9 +429,7 @@ fn cleanup_stale_temp_files(dir: &Path) -> Result<(), PersistenceError> {
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .map_or(false, |name| {
-                    name.starts_with('.') && name.ends_with(".tmp")
-                })
+                .is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp"))
         {
             let _ = fs::remove_file(&path);
         }
@@ -439,6 +445,7 @@ fn hex_hash(hash: &Hash256) -> String {
 mod tests {
     use super::*;
     use crate::chain_engine::{compute_block_merkle_root, Block, ChainEngine};
+    use crate::params::BLOCKS_PER_QUARTER;
     use crate::pow_randomx::{BlockHeader, MockRandomXHasher};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -561,6 +568,67 @@ mod tests {
         );
         store.save_engine_snapshot(&engine).unwrap();
 
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(_))
+        ));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_replay_accepts_post_quarter_state_and_rejects_monetary_tampering() {
+        let dir = temp_dir("post_quarter_snapshot");
+        let store = DiskStore::new(&dir).unwrap();
+        let seed = [0xAC; 32];
+        let hasher = SnapshotReplayHasher;
+        let mut engine = ChainEngine::new(seed, 1_000, 125);
+
+        for height in 0..=BLOCKS_PER_QUARTER {
+            let difficulty_target = if height == 0 {
+                [0xFF; 32]
+            } else {
+                engine.expected_next_difficulty_target().unwrap()
+            };
+            let header = BlockHeader {
+                version: 1,
+                height,
+                prev_block_hash: engine.tip_hash().unwrap_or([0; 32]),
+                merkle_root: compute_block_merkle_root(&[], "miner", 0),
+                timestamp: 1_700_000_000 + height * 120,
+                difficulty_target,
+                nonce: 0,
+            };
+            engine
+                .submit_block(
+                    Block {
+                        header,
+                        reward_recipient: "miner".into(),
+                        txs: Vec::new(),
+                    },
+                    &hasher,
+                    "miner",
+                    0,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(engine.state.monetary.block_height, BLOCKS_PER_QUARTER + 1);
+        store.save_engine_snapshot(&engine).unwrap();
+        let restored = store.load_engine_snapshot().unwrap();
+        assert_eq!(restored.state.monetary, engine.state.monetary);
+
+        let mut tampered = engine.clone();
+        tampered.state.monetary.quarter_start_supply += 1;
+        store.save_engine_snapshot(&tampered).unwrap();
+        assert!(matches!(
+            store.load_engine_snapshot(),
+            Err(PersistenceError::SemanticValidation(_))
+        ));
+
+        let mut tampered = engine;
+        tampered.state.monetary.miner_reward_pool += 1;
+        store.save_engine_snapshot(&tampered).unwrap();
         assert!(matches!(
             store.load_engine_snapshot(),
             Err(PersistenceError::SemanticValidation(_))

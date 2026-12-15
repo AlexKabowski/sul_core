@@ -345,6 +345,10 @@ impl Mempool {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn pending_txs(&self) -> impl Iterator<Item = &HybridTx> {
         self.order.iter().filter_map(|id| self.entries.get(id))
     }
@@ -466,11 +470,9 @@ impl Mempool {
 
             if keep {
                 kept_order.push_back(id);
-            } else if let Some(tx) = self.entries.remove(&id) {
-                if let HybridTx::Confidential { tx: ctx, .. } = tx {
-                    for inp in ctx.inputs {
-                        self.pending_key_images.remove(&inp.key_image);
-                    }
+            } else if let Some(HybridTx::Confidential { tx: ctx, .. }) = self.entries.remove(&id) {
+                for inp in ctx.inputs {
+                    self.pending_key_images.remove(&inp.key_image);
                 }
             }
         }
@@ -1067,7 +1069,7 @@ impl ChainEngine {
             .nodes
             .get(parent_hash)
             .ok_or(ChainEngineError::UnknownParent(*parent_hash))?;
-        if child_height % DIFFICULTY_RETARGET_WINDOW_BLOCKS != 0 {
+        if !child_height.is_multiple_of(DIFFICULTY_RETARGET_WINDOW_BLOCKS) {
             return Ok(parent.block.header.difficulty_target);
         }
 
@@ -1980,7 +1982,7 @@ mod tests {
 
         let mut prev_hash = gen_hash;
         let mut ts = 1_700_000_000u64;
-        let blocks_needed = (ANTI_SPAM_ANCHOR_WINDOW_BLOCKS as u64) + 2;
+        let blocks_needed = ANTI_SPAM_ANCHOR_WINDOW_BLOCKS + 2;
         for height in 1..=blocks_needed {
             ts += 120;
             let (blk, h) = empty_block(&hasher, &seed, height, prev_hash, ts, occ);

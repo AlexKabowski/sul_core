@@ -98,6 +98,23 @@ not submit to a separately running daemon through this read-only local RPC.
 To run a node without the local service, use `--rpc-enabled false`; without
 credentials and without this explicit opt-out, daemon startup fails.
 
+P2P peer authentication uses a dedicated shared key, never the public
+`network_id`: `run` requires `--peer-auth-key-file` (64 hex characters) and
+accepts `--pin-peers id=<64 hex TLS certificate fingerprint>,...`. Once any peer
+is pinned, only pinned peers with a matching fingerprint are accepted.
+`P2pNode::new` generates a random key, so peers do not authenticate until a
+shared key is set with `with_peer_auth_key`.
+
+P2P hello proofs now derive a separate key for each peer ID, so nodes using the
+old hello proof are incompatible. The default derivation uses the public peer ID
+and does **not** authenticate an identity against impersonation. Embedders can
+configure the same secret on all participating `P2pNode`s with
+`with_peer_auth_key`, and pin expected peer certificates using
+`with_pinned_fingerprint` and `TcpPeerTransport::pin_peer_fingerprint` (or
+`connect_peer_with_fingerprint` for outgoing connections). The daemon does not
+currently expose these settings and generates a new TLS certificate on startup;
+without externally configured pins, its peer identities are not authenticated.
+
 Block occupancy is consensus-derived from the number of included transactions
 relative to the protocol transaction limit. Miners may omit `--occupancy-ppm`;
 when supplied, it must equal that objective value. Transaction challenges may

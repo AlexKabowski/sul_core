@@ -31,23 +31,23 @@ impl U512 {
 
     fn from_be_bytes_256(bytes: &Hash256) -> Self {
         let mut limbs = [0u64; 8];
-        for i in 0..4 {
+        for (i, limb) in limbs.iter_mut().enumerate().take(4) {
             let start = 32 - (i + 1) * 8;
             let mut buf = [0u8; 8];
             buf.copy_from_slice(&bytes[start..start + 8]);
-            limbs[i] = u64::from_be_bytes(buf);
+            *limb = u64::from_be_bytes(buf);
         }
         Self { limbs }
     }
 
-    fn to_be_bytes_256_saturated(&self) -> Hash256 {
+    fn as_be_bytes_256_saturated(&self) -> Hash256 {
         if self.limbs[4..].iter().any(|&limb| limb != 0) {
             return MAX_DIFFICULTY_TARGET;
         }
         let mut out = [0u8; 32];
-        for i in 0..4 {
+        for (i, limb) in self.limbs.iter().enumerate().take(4) {
             let start = 32 - (i + 1) * 8;
-            out[start..start + 8].copy_from_slice(&self.limbs[i].to_be_bytes());
+            out[start..start + 8].copy_from_slice(&limb.to_be_bytes());
         }
         out
     }
@@ -133,8 +133,8 @@ impl U512 {
         let hi_rhs = (rhs >> 64) as u64;
         let mut out = U512::zero();
 
-        for i in 0..8 {
-            let a = self.limbs[i] as u128;
+        for (i, limb) in self.limbs.iter().enumerate() {
+            let a = *limb as u128;
 
             let p_lo = a * lo_rhs as u128;
             let mut carry = p_lo;
@@ -257,7 +257,7 @@ fn mul_div_u256_be(target: &Hash256, num: u128, den: u128) -> Hash256 {
     let base = U512::from_be_bytes_256(target);
     let product = base.mul_u128(num);
     let quotient = product.div_u128(den);
-    quotient.to_be_bytes_256_saturated()
+    quotient.as_be_bytes_256_saturated()
 }
 
 pub fn retarget_difficulty_with_window(
@@ -643,13 +643,13 @@ mod tests {
         let target = [0x10u8; 32];
         let value = U512::from_be_bytes_256(&target);
 
-        assert_eq!(value.to_be_bytes_256_saturated(), target);
+        assert_eq!(value.as_be_bytes_256_saturated(), target);
         assert_eq!(
-            value.mul_u128(2).div_u128(1).to_be_bytes_256_saturated(),
+            value.mul_u128(2).div_u128(1).as_be_bytes_256_saturated(),
             [0x20u8; 32]
         );
         assert_eq!(
-            value.mul_u128(1).div_u128(2).to_be_bytes_256_saturated(),
+            value.mul_u128(1).div_u128(2).as_be_bytes_256_saturated(),
             [0x08u8; 32]
         );
     }

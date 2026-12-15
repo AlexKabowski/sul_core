@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::chain_engine::{hybrid_tx_digest, hybrid_tx_nonce, ChainEngine};
 use crate::chain_state::HybridTx;
@@ -14,6 +15,9 @@ use crate::ledger::account_id_from_secret;
 use crate::monetary::MonetaryState;
 use crate::params::ATOMIC_UNITS_PER_DNK;
 use crate::privacy::{StealthAddress, StealthWalletKeys};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
 
 pub type KeyBytes32 = [u8; 32];
 pub const WALLET_FILE_NAME: &str = "wallet_store.json";
@@ -21,6 +25,102 @@ pub const ALIAS_PREFIX: &str = "DNK";
 pub const WALLET_STORE_VERSION: u32 = 3;
 
 static WALLET_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes {
+    bytes: Vec<u8>,
+}
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn derive_encryption_key(passphrase: &[u8], salt: &[u8]) -> Result<SecretBytes, WalletError> {
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|e| WalletError::Parse(format!("argon2 params error: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    let mut key_bytes = vec![0u8; 32];
+    argon2
+        .hash_password_into(passphrase, salt, &mut key_bytes)
+        .map_err(|e| WalletError::Parse(format!("argon2 kdf error: {e}")))?;
+
+    Ok(SecretBytes::new(key_bytes))
+}
+
+fn encrypt_payload(
+    passphrase: &[u8],
+    salt: &[u8],
+    nonce_12: &[u8; 12],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let key_secret = derive_encryption_key(passphrase, salt)?;
+    let key = aes_gcm::Key::<Aes256Gcm>::from_slice(key_secret.as_slice());
+    let cipher = Aes256Gcm::new(key);
+    let nonce = Nonce::from_slice(nonce_12);
+
+    cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|e| WalletError::Parse(format!("aes-256-gcm encrypt error: {e}")))
+}
+
+fn decrypt_payload(
+    passphrase: &[u8],
+    salt: &[u8],
+    nonce_12: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let key_secret = derive_encryption_key(passphrase, salt)?;
+    let key = aes_gcm::Key::<Aes256Gcm>::from_slice(key_secret.as_slice());
+    let cipher = Aes256Gcm::new(key);
+    let nonce = Nonce::from_slice(nonce_12);
+
+    cipher.decrypt(nonce, ciphertext).map_err(|_| {
+        WalletError::Parse(
+            "failed to decrypt wallet store (wrong passphrase or tampered data)".into(),
+        )
+    })
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+    }
+}
+
+fn generate_salt_and_nonce() -> ([u8; 16], [u8; 12]) {
+    let seq = WALLET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut h_salt = Hasher::new();
+    h_salt.update(b"DNK_WALLET_KDF_SALT_V1");
+    h_salt.update(&std::process::id().to_le_bytes());
+    h_salt.update(&seq.to_le_bytes());
+    h_salt.update(&now_nanos.to_le_bytes());
+    let salt_full = *h_salt.finalize().as_bytes();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_full[..16]);
+
+    let mut h_nonce = Hasher::new();
+    h_nonce.update(b"DNK_WALLET_GCM_NONCE_V1");
+    h_nonce.update(&salt);
+    h_nonce.update(&seq.to_le_bytes());
+    h_nonce.update(&now_nanos.to_le_bytes());
+    let nonce_full = *h_nonce.finalize().as_bytes();
+    let mut nonce_12 = [0u8; 12];
+    nonce_12.copy_from_slice(&nonce_full[..12]);
+
+    (salt, nonce_12)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletError {
@@ -314,7 +414,7 @@ fn decode_hex_bytes(hex_str: &str) -> Result<Vec<u8>, WalletError> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    if trimmed.len() % 2 != 0 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !trimmed.len().is_multiple_of(2) || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(WalletError::Parse(
             "invalid hex-encoded field in wallet store".into(),
         ));
@@ -572,7 +672,7 @@ impl WalletStore {
             .accounts
             .iter()
             .find(|a| a.alias == valid_alias)
-            .ok_or_else(|| WalletError::UnknownAlias(valid_alias))?;
+            .ok_or(WalletError::UnknownAlias(valid_alias))?;
         Ok(acc
             .receive_addresses
             .iter()
@@ -621,7 +721,6 @@ impl WalletStore {
         let content = fs::read_to_string(&path).map_err(|e| WalletError::Io(e.to_string()))?;
         let mut store = WalletStore::new();
         let mut acc_index_by_alias: HashMap<String, usize> = HashMap::new();
-        let mut file_version: u32;
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -629,7 +728,7 @@ impl WalletStore {
                 continue;
             }
             if let Some(ver_str) = trimmed.strip_prefix("version=") {
-                file_version = ver_str
+                let file_version = ver_str
                     .parse::<u32>()
                     .map_err(|e| WalletError::Parse(e.to_string()))?;
                 if file_version == 0 || file_version > WALLET_STORE_VERSION {
@@ -745,6 +844,219 @@ impl WalletStore {
                                 label,
                                 confidential_stealth,
                                 derivation_version,
+                            });
+                    }
+                }
+                ["dir", alias, addr] => {
+                    store
+                        .alias_directory
+                        .insert((*alias).to_string(), (*addr).to_string());
+                }
+                _ => {
+                    return Err(WalletError::Parse(format!(
+                        "unrecognized wallet record: {trimmed}"
+                    )));
+                }
+            }
+        }
+        Ok(store)
+    }
+    pub fn save_encrypted_to_dir(
+        &self,
+        dir: &Path,
+        passphrase: &str,
+    ) -> Result<PathBuf, WalletError> {
+        if passphrase.is_empty() {
+            return Err(WalletError::Parse(
+                "wallet passphrase cannot be empty".into(),
+            ));
+        }
+        fs::create_dir_all(dir).map_err(|e| WalletError::Io(e.to_string()))?;
+        cleanup_stale_temp_files(dir)?;
+        let path = dir.join(WALLET_FILE_NAME);
+
+        let serialized = self.serialize_plain_lines();
+        let (salt, nonce_12) = generate_salt_and_nonce();
+        let ciphertext = encrypt_payload(
+            passphrase.as_bytes(),
+            &salt,
+            &nonce_12,
+            serialized.as_bytes(),
+        )?;
+
+        let framed = format!(
+            "encrypted_v1|{}|{}|{}\n",
+            bytes_to_lower_hex(&salt),
+            bytes_to_lower_hex(&nonce_12),
+            bytes_to_lower_hex(&ciphertext),
+        );
+        write_atomic_file(&path, &framed)?;
+        Ok(path)
+    }
+
+    pub fn load_encrypted_from_dir(dir: &Path, passphrase: &str) -> Result<Self, WalletError> {
+        if passphrase.is_empty() {
+            return Err(WalletError::Parse(
+                "wallet passphrase cannot be empty".into(),
+            ));
+        }
+        cleanup_stale_temp_files(dir)?;
+        let path = dir.join(WALLET_FILE_NAME);
+        let content = fs::read_to_string(&path).map_err(|e| WalletError::Io(e.to_string()))?;
+        let first_line = content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .ok_or_else(|| WalletError::Parse("empty wallet file".into()))?;
+
+        let Some(rest) = first_line.strip_prefix("encrypted_v1|") else {
+            return Err(WalletError::Parse(
+                "wallet file is not in encrypted_v1 format".into(),
+            ));
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 3 {
+            return Err(WalletError::Parse("malformed encrypted_v1 header".into()));
+        }
+
+        let salt = decode_hex_bytes(parts[0])?;
+        let nonce_vec = decode_hex_bytes(parts[1])?;
+        let ciphertext = decode_hex_bytes(parts[2])?;
+        if nonce_vec.len() != 12 {
+            return Err(WalletError::Parse(
+                "invalid nonce length for AES-256-GCM".into(),
+            ));
+        }
+        let mut nonce_12 = [0u8; 12];
+        nonce_12.copy_from_slice(&nonce_vec);
+
+        let plain_bytes = decrypt_payload(passphrase.as_bytes(), &salt, &nonce_12, &ciphertext)?;
+        let plain_secret = SecretBytes::new(plain_bytes);
+        let plain_str = std::str::from_utf8(plain_secret.as_slice())
+            .map_err(|e| WalletError::Parse(e.to_string()))?;
+
+        Self::parse_plain_lines(plain_str)
+    }
+    fn serialize_plain_lines(&self) -> String {
+        let mut serialized = String::new();
+        serialized.push_str(&format!("version={WALLET_STORE_VERSION}\n"));
+        for acc in &self.accounts {
+            serialized.push_str(&format!(
+                "account|{}|{}|{}|{}\n",
+                acc.alias,
+                acc.primary_address,
+                acc.next_index,
+                bytes_to_lower_hex(&acc.key_material.master_seed)
+            ));
+            for recv in &acc.receive_addresses {
+                serialized.push_str(&format!(
+                    "recv|{}|{}|{}|{}|{}\n",
+                    acc.alias,
+                    recv.index,
+                    recv.confidential_stealth,
+                    recv.address,
+                    encode_label_field(recv.label.as_deref())
+                ));
+            }
+        }
+        for (alias, addr) in &self.alias_directory {
+            serialized.push_str(&format!("dir|{}|{}\n", alias, addr));
+        }
+        serialized
+    }
+
+    fn parse_plain_lines(content: &str) -> Result<Self, WalletError> {
+        let mut store = WalletStore::new();
+        let mut acc_index_by_alias: HashMap<String, usize> = HashMap::new();
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ver_str) = trimmed.strip_prefix("version=") {
+                let file_version = ver_str
+                    .parse::<u32>()
+                    .map_err(|e| WalletError::Parse(e.to_string()))?;
+                if file_version == 0 || file_version > WALLET_STORE_VERSION {
+                    return Err(WalletError::Parse(format!(
+                        "unsupported wallet store version: {file_version}"
+                    )));
+                }
+                continue;
+            }
+
+            let parts: Vec<&str> = trimmed.split('|').collect();
+            match parts.as_slice() {
+                ["account", alias, primary, next_idx] => {
+                    let next_index = next_idx
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let fallback_seed = format!("{alias}:{primary}");
+                    let key_material =
+                        CryptographicKeyMaterial::from_seed_material(fallback_seed.as_bytes());
+                    let idx = store.accounts.len();
+                    store.accounts.push(WalletAccount {
+                        alias: (*alias).to_string(),
+                        primary_address: (*primary).to_string(),
+                        receive_addresses: Vec::new(),
+                        next_index,
+                        key_material,
+                    });
+                    acc_index_by_alias.insert((*alias).to_string(), idx);
+                }
+                ["account", alias, primary, next_idx, seed_hex] => {
+                    let next_index = next_idx
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let seed_bytes = decode_hex_bytes(seed_hex)?;
+                    let key_material = CryptographicKeyMaterial::from_seed_material(&seed_bytes);
+                    let idx = store.accounts.len();
+                    store.accounts.push(WalletAccount {
+                        alias: (*alias).to_string(),
+                        primary_address: (*primary).to_string(),
+                        receive_addresses: Vec::new(),
+                        next_index,
+                        key_material,
+                    });
+                    acc_index_by_alias.insert((*alias).to_string(), idx);
+                }
+                ["recv", alias, r_idx, stealth_str, addr] => {
+                    let index = r_idx
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let confidential_stealth = stealth_str
+                        .parse::<bool>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
+                        store.accounts[a_idx]
+                            .receive_addresses
+                            .push(ReceiveAddress {
+                                index,
+                                address: (*addr).to_string(),
+                                label: None,
+                                confidential_stealth,
+                                derivation_version: 1,
+                            });
+                    }
+                }
+                ["recv", alias, r_idx, stealth_str, addr, label_hex] => {
+                    let index = r_idx
+                        .parse::<u32>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let confidential_stealth = stealth_str
+                        .parse::<bool>()
+                        .map_err(|e| WalletError::Parse(e.to_string()))?;
+                    let label = decode_label_field(label_hex)?;
+                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
+                        store.accounts[a_idx]
+                            .receive_addresses
+                            .push(ReceiveAddress {
+                                index,
+                                address: (*addr).to_string(),
+                                label,
+                                confidential_stealth,
+                                derivation_version: 1,
                             });
                     }
                 }

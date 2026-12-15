@@ -657,6 +657,8 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
             "rpc-cert",
             "rpc-key",
             "rpc-client-ca",
+            "peer-auth-key-file",
+            "pin-peers",
         ],
     )?;
     let listen = options
@@ -716,6 +718,9 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
             "cannot start P2P before the local chain contains a genesis block".into(),
         )
     })?;
+    let peer_auth_key = read_hex32_file(required_option(&options, "peer-auth-key-file")?)?;
+    let pinned_peers =
+        parse_pinned_peers(options.get("pin-peers").map(String::as_str).unwrap_or(""))?;
     let hasher = RealRandomXHasher::new(&engine.genesis_seed).map_err(RpcError::Hasher)?;
     let mut transport =
         TcpPeerTransport::bind(listen_addr, DEFAULT_TCP_TIMEOUT_MS).map_err(p2p_error)?;
@@ -744,10 +749,15 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
 
     let mut node = P2pNode::new(peer_id.clone(), engine.genesis_seed, genesis_hash)
         .with_tls_fingerprint(transport.tls_fingerprint())
+        .with_peer_auth_key(peer_auth_key)
         .with_store(store);
+    for (remote_id, fingerprint) in pinned_peers {
+        transport.pin_peer_fingerprint(remote_id.clone(), fingerprint);
+        node = node.with_pinned_fingerprint(remote_id, fingerprint);
+    }
     for (remote_id, address) in &peer_specs {
-        match transport.connect_peer(remote_id.clone(), *address) {
-            Ok(()) => queue_message(&mut transport, remote_id, node.hello()),
+        match transport.start_connect_peer(remote_id.clone(), *address) {
+            Ok(()) => {}
             Err(error) => eprintln!("Could not connect to peer {remote_id}: {error}"),
         }
     }
@@ -760,6 +770,12 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
     );
 
     loop {
+        for (remote_id, result) in transport.poll_outgoing_connections() {
+            match result {
+                Ok(()) => queue_message(&mut transport, &remote_id, node.hello()),
+                Err(error) => eprintln!("Could not connect to peer {remote_id}: {error}"),
+            }
+        }
         if let Some(server) = &local_rpc {
             server
                 .check_worker()
@@ -838,26 +854,26 @@ fn run_p2p_daemon(args: &[String], data_directory: PathBuf) -> Result<String, Rp
         }
 
         let now = Instant::now();
-        for (remote_id, _) in &peer_specs {
+        for (remote_id, address) in &peer_specs {
             if transport.is_connected(remote_id) {
                 if let Some(state) = reconnect_states.get_mut(remote_id) {
                     state.reset();
                 }
                 continue;
             }
+            if transport.is_connecting(remote_id) {
+                continue;
+            }
             let should_retry = reconnect_states
                 .get(remote_id)
-                .map_or(true, |state| state.can_retry(now));
+                .is_none_or(|state| state.can_retry(now));
             if should_retry {
                 let state = reconnect_states
                     .entry(remote_id.clone())
                     .or_insert_with(|| ReconnectState::new(now));
                 state.record_attempt(now);
-                match transport.reconnect_peer(remote_id) {
-                    Ok(()) => {
-                        state.reset();
-                        queue_message(&mut transport, remote_id, node.hello());
-                    }
+                match transport.start_connect_peer(remote_id.clone(), *address) {
+                    Ok(()) => {}
                     Err(error) => eprintln!(
                         "Could not reconnect to peer {remote_id} (next backoff {}s): {error}",
                         state.backoff_secs
@@ -1003,6 +1019,52 @@ fn run_pending_cli(args: &[String]) -> Result<String, RpcError> {
     Ok(output)
 }
 
+fn decode_hex32(value: &str, what: &str) -> Result<[u8; 32], RpcError> {
+    let value = value.trim();
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RpcError::InvalidArgument(format!(
+            "{what} must contain exactly 64 hexadecimal characters"
+        )));
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|error| RpcError::InvalidArgument(format!("invalid {what}: {error}")))?;
+    }
+    Ok(out)
+}
+
+fn read_hex32_file(path: &str) -> Result<[u8; 32], RpcError> {
+    let contents = std::fs::read_to_string(path).map_err(|error| {
+        RpcError::InvalidArgument(format!("cannot read --peer-auth-key-file: {error}"))
+    })?;
+    decode_hex32(&contents, "peer authentication key")
+}
+
+/// Parses `peer_id=<64 hex>` pairs separated by commas.
+fn parse_pinned_peers(value: &str) -> Result<Vec<(String, [u8; 32])>, RpcError> {
+    let mut pins = Vec::new();
+    for entry in value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (id, fingerprint) = entry.split_once('=').ok_or_else(|| {
+            RpcError::InvalidArgument(format!("invalid --pin-peers entry {entry}"))
+        })?;
+        if id.trim().is_empty() || pins.iter().any(|(existing, _)| existing == id.trim()) {
+            return Err(RpcError::InvalidArgument(format!(
+                "invalid --pin-peers peer ID {id}"
+            )));
+        }
+        pins.push((
+            id.trim().to_string(),
+            decode_hex32(fingerprint, "peer fingerprint")?,
+        ));
+    }
+    Ok(pins)
+}
+
 fn parse_peer_specs(value: &str) -> Result<Vec<(String, SocketAddr)>, RpcError> {
     if value.trim().is_empty() {
         return Ok(Vec::new());
@@ -1040,13 +1102,13 @@ fn p2p_error(error: P2pError) -> RpcError {
 }
 
 fn parse_options(args: &[String]) -> Result<HashMap<String, String>, RpcError> {
-    if args.len() % 2 != 0 {
+    if !args.len().is_multiple_of(2) {
         return Err(RpcError::InvalidArgument(
             "options must be supplied as --name value pairs".into(),
         ));
     }
     let mut options = HashMap::new();
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         let name = pair[0].strip_prefix("--").ok_or_else(|| {
             RpcError::InvalidArgument(format!("expected option, got {}", pair[0]))
         })?;
@@ -1106,7 +1168,7 @@ fn parse_dnk_amount(value: &str) -> Result<u128, RpcError> {
     if parts.next().is_some()
         || whole.is_empty()
         || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || fraction.map_or(false, |digits| {
+        || fraction.is_some_and(|digits| {
             digits.is_empty()
                 || digits.len() > 8
                 || !digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -1536,7 +1598,6 @@ mod tests {
         restored.load_snapshot().unwrap();
         assert_eq!(restored.engine.genesis_seed, [0xA3; 32]);
         assert_eq!(restored.status().mempool_len, 1);
-        drop(restored);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
     }
