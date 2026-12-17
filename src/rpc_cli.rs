@@ -26,7 +26,6 @@ use crate::pow_randomx::{
     BLOCK_HEADER_VERSION_V1,
 };
 use crate::privacy::verify_confidential_tx_against_outputs;
-use crate::tui::run_tui_loop;
 use crate::wallet::{self, PendingAmountView, TxPrivacyMode, WalletStore};
 
 pub const DEFAULT_DATA_DIRECTORY: &str = ".sul-node";
@@ -380,7 +379,10 @@ pub fn run_cli_args<H: RandomXHasher>(
 
     match command {
         "tui" => {
-            reject_unknown_options(&options, &["account", "alias", "network", "peers"])?;
+            reject_unknown_options(
+                &options,
+                &["account", "alias", "network", "peers", "wallet-dir"],
+            )?;
             let account = options
                 .get("account")
                 .map(String::as_str)
@@ -399,8 +401,23 @@ pub fn run_cli_args<H: RandomXHasher>(
                 })
                 .transpose()?
                 .unwrap_or(0);
+            let wallet_dir = options
+                .get("wallet-dir")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    rpc.store
+                        .map(|_| std::path::PathBuf::from(DEFAULT_DATA_DIRECTORY))
+                });
 
-            run_tui_loop(rpc, hasher, account, alias, network, peers)?;
+            crate::tui::run_tui_loop_with_wallet_dir(
+                rpc,
+                hasher,
+                account,
+                alias,
+                network,
+                peers,
+                wallet_dir.as_deref(),
+            )?;
             Ok("tui_closed=true".into())
         }
         "status" => {
@@ -1268,7 +1285,7 @@ fn command_usage(command: &str) -> String {
         "snapshot" => "usage: sul-node snapshot [--data-dir PATH]".into(),
         "run" => "usage: sul-node run --peer-id <ID> [--listen <ADDR>] [--peers <ID@ADDR,...>] [--rpc-enabled <true|false>] [--rpc-addr <LOOPBACK>] [--rpc-cert <DER>] [--rpc-key <PKCS8-DER>] [--rpc-client-ca <DER>] [--data-dir PATH]".into(),
         "pending" => "usage: sul-node pending --alias <ALIAS> --wallet-dir <PATH> --rpc-cert <DER> --rpc-key <PKCS8-DER> --rpc-server-ca <DER> [--rpc-addr <LOOPBACK>] [--occupancy-ppm <PPM>]".into(),
-        "tui" => "usage: sul-node tui [--account <ID>] [--alias <DNK-XXXXXX-D>] [--network <NAME>] [--peers <N>] [--data-dir PATH]".into(),
+        "tui" => "usage: sul-node tui [--account <ID>] [--alias <DNK-XXXXXX-D>] [--network <NAME>] [--peers <N>] [--wallet-dir PATH]".into(),
         _ => usage(),
     }
 }

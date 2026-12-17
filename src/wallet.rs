@@ -122,6 +122,34 @@ fn generate_salt_and_nonce() -> ([u8; 16], [u8; 12]) {
     (salt, nonce_12)
 }
 
+fn generate_fresh_wallet_seed_and_hex6(hint: &str) -> (KeyBytes32, String) {
+    let seq = WALLET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stack_marker: usize = {
+        let local = seq;
+        &local as *const u64 as usize
+    };
+
+    let mut h_seed = Hasher::new();
+    h_seed.update(b"DNK_NEW_WALLET_MASTER_SEED_V1");
+    h_seed.update(&std::process::id().to_le_bytes());
+    h_seed.update(&seq.to_le_bytes());
+    h_seed.update(&now_nanos.to_le_bytes());
+    h_seed.update(&(stack_marker as u64).to_le_bytes());
+    h_seed.update(hint.as_bytes());
+    let seed: KeyBytes32 = *h_seed.finalize().as_bytes();
+
+    let mut h_alias = Hasher::new();
+    h_alias.update(b"DNK_NEW_WALLET_ALIAS_PAYLOAD_V1");
+    h_alias.update(&seed);
+    let alias_bytes = *h_alias.finalize().as_bytes();
+    let hex6 = bytes_to_lower_hex(&alias_bytes[..3]).to_ascii_uppercase();
+    (seed, hex6)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletError {
     Io(String),
@@ -399,7 +427,7 @@ fn domain_hash_32(domain: &[u8], data: &[u8]) -> KeyBytes32 {
     *hasher.finalize().as_bytes()
 }
 
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+pub fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -616,6 +644,38 @@ impl WalletStore {
         Ok(self.accounts.last_mut().expect("just pushed account"))
     }
 
+    pub fn create_generated_account(&mut self, hint: &str) -> Result<String, WalletError> {
+        let (seed, hex6) = generate_fresh_wallet_seed_and_hex6(hint);
+        let seed_hex = bytes_to_lower_hex(&seed);
+        let acc = self.create_account(&hex6, &seed_hex)?;
+        acc.key_material = CryptographicKeyMaterial::from_master_seed(seed);
+        let primary_address = acc
+            .key_material
+            .derive_protocol_address(0, AddressKind::Standard)
+            .address;
+        acc.primary_address = primary_address.clone();
+        if let Some(first_recv) = acc.receive_addresses.first_mut() {
+            first_recv.address = primary_address.clone();
+            first_recv.derivation_version = 2;
+        }
+        let alias = acc.alias.clone();
+        self.alias_directory.insert(alias.clone(), primary_address);
+        Ok(alias)
+    }
+
+    pub fn account_by_alias(&self, alias: &str) -> Result<&WalletAccount, WalletError> {
+        let valid = validate_alias(alias)?;
+        self.accounts
+            .iter()
+            .find(|a| a.alias == valid)
+            .ok_or(WalletError::UnknownAlias(valid))
+    }
+
+    pub fn signing_key_for_alias(&self, alias: &str) -> Result<KeyBytes32, WalletError> {
+        let acc = self.account_by_alias(alias)?;
+        Ok(acc.key_material.transparent_signing_key(0))
+    }
+
     pub fn derive_receive_address(
         &mut self,
         alias: &str,
@@ -685,32 +745,7 @@ impl WalletStore {
         cleanup_stale_temp_files(dir)?;
         let path = dir.join(WALLET_FILE_NAME);
 
-        let mut serialized = String::new();
-        serialized.push_str(&format!("version={WALLET_STORE_VERSION}\n"));
-        for acc in &self.accounts {
-            serialized.push_str(&format!(
-                "account|{}|{}|{}|{}\n",
-                acc.alias,
-                acc.primary_address,
-                acc.next_index,
-                bytes_to_lower_hex(&acc.key_material.master_seed)
-            ));
-            for recv in &acc.receive_addresses {
-                serialized.push_str(&format!(
-                    "recv|{}|{}|{}|{}|{}|{}\n",
-                    acc.alias,
-                    recv.index,
-                    recv.confidential_stealth,
-                    recv.address,
-                    encode_label_field(recv.label.as_deref()),
-                    recv.derivation_version
-                ));
-            }
-        }
-        for (alias, addr) in &self.alias_directory {
-            serialized.push_str(&format!("dir|{}|{}\n", alias, addr));
-        }
-
+        let serialized = self.serialize_plain_lines();
         write_atomic_file(&path, &serialized)?;
         Ok(path)
     }
@@ -719,147 +754,7 @@ impl WalletStore {
         cleanup_stale_temp_files(dir)?;
         let path = dir.join(WALLET_FILE_NAME);
         let content = fs::read_to_string(&path).map_err(|e| WalletError::Io(e.to_string()))?;
-        let mut store = WalletStore::new();
-        let mut acc_index_by_alias: HashMap<String, usize> = HashMap::new();
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(ver_str) = trimmed.strip_prefix("version=") {
-                let file_version = ver_str
-                    .parse::<u32>()
-                    .map_err(|e| WalletError::Parse(e.to_string()))?;
-                if file_version == 0 || file_version > WALLET_STORE_VERSION {
-                    return Err(WalletError::Parse(format!(
-                        "unsupported wallet store version: {file_version}"
-                    )));
-                }
-                continue;
-            }
-
-            let parts: Vec<&str> = trimmed.split('|').collect();
-            match parts.as_slice() {
-                ["account", alias, primary, next_idx] => {
-                    let next_index = next_idx
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let fallback_seed = format!("{alias}:{primary}");
-                    let key_material =
-                        CryptographicKeyMaterial::from_seed_material(fallback_seed.as_bytes());
-                    let idx = store.accounts.len();
-                    store.accounts.push(WalletAccount {
-                        alias: (*alias).to_string(),
-                        primary_address: (*primary).to_string(),
-                        receive_addresses: Vec::new(),
-                        next_index,
-                        key_material,
-                    });
-                    acc_index_by_alias.insert((*alias).to_string(), idx);
-                }
-                ["account", alias, primary, next_idx, seed_hex] => {
-                    let next_index = next_idx
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let seed_bytes = decode_hex_bytes(seed_hex)?;
-                    let key_material = if seed_bytes.len() == 32 {
-                        let mut ms = [0u8; 32];
-                        ms.copy_from_slice(&seed_bytes);
-                        CryptographicKeyMaterial::from_master_seed(ms)
-                    } else {
-                        CryptographicKeyMaterial::from_seed_material(&seed_bytes)
-                    };
-                    let idx = store.accounts.len();
-                    store.accounts.push(WalletAccount {
-                        alias: (*alias).to_string(),
-                        primary_address: (*primary).to_string(),
-                        receive_addresses: Vec::new(),
-                        next_index,
-                        key_material,
-                    });
-                    acc_index_by_alias.insert((*alias).to_string(), idx);
-                }
-                ["recv", alias, r_idx, stealth_str, addr] => {
-                    let index = r_idx
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let confidential_stealth = stealth_str
-                        .parse::<bool>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
-                        store.accounts[a_idx]
-                            .receive_addresses
-                            .push(ReceiveAddress {
-                                index,
-                                address: (*addr).to_string(),
-                                label: None,
-                                confidential_stealth,
-                                derivation_version: 1,
-                            });
-                    }
-                }
-                ["recv", alias, r_idx, stealth_str, addr, label_hex] => {
-                    let index = r_idx
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let confidential_stealth = stealth_str
-                        .parse::<bool>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let label = decode_label_field(label_hex)?;
-                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
-                        store.accounts[a_idx]
-                            .receive_addresses
-                            .push(ReceiveAddress {
-                                index,
-                                address: (*addr).to_string(),
-                                label,
-                                confidential_stealth,
-                                derivation_version: 1,
-                            });
-                    }
-                }
-                ["recv", alias, r_idx, stealth_str, addr, label_hex, version] => {
-                    let index = r_idx
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let confidential_stealth = stealth_str
-                        .parse::<bool>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    let derivation_version = version
-                        .parse::<u32>()
-                        .map_err(|e| WalletError::Parse(e.to_string()))?;
-                    if derivation_version != 1 && derivation_version != 2 {
-                        return Err(WalletError::Parse(format!(
-                            "unsupported address derivation version: {derivation_version}"
-                        )));
-                    }
-                    let label = decode_label_field(label_hex)?;
-                    if let Some(&a_idx) = acc_index_by_alias.get(*alias) {
-                        store.accounts[a_idx]
-                            .receive_addresses
-                            .push(ReceiveAddress {
-                                index,
-                                address: (*addr).to_string(),
-                                label,
-                                confidential_stealth,
-                                derivation_version,
-                            });
-                    }
-                }
-                ["dir", alias, addr] => {
-                    store
-                        .alias_directory
-                        .insert((*alias).to_string(), (*addr).to_string());
-                }
-                _ => {
-                    return Err(WalletError::Parse(format!(
-                        "unrecognized wallet record: {trimmed}"
-                    )));
-                }
-            }
-        }
-        Ok(store)
+        Self::parse_plain_lines(&content)
     }
     pub fn save_encrypted_to_dir(
         &self,
@@ -1010,7 +905,12 @@ impl WalletStore {
                         .parse::<u32>()
                         .map_err(|e| WalletError::Parse(e.to_string()))?;
                     let seed_bytes = decode_hex_bytes(seed_hex)?;
-                    let key_material = CryptographicKeyMaterial::from_seed_material(&seed_bytes);
+                    let mut master_seed = [0; 32];
+                    if seed_bytes.len() != master_seed.len() {
+                        return Err(WalletError::Parse("invalid master seed length".into()));
+                    }
+                    master_seed.copy_from_slice(&seed_bytes);
+                    let key_material = CryptographicKeyMaterial::from_master_seed(master_seed);
                     let idx = store.accounts.len();
                     store.accounts.push(WalletAccount {
                         alias: (*alias).to_string(),
@@ -1036,7 +936,13 @@ impl WalletStore {
                                 address: (*addr).to_string(),
                                 label: None,
                                 confidential_stealth,
-                                derivation_version: 1,
+                                derivation_version: if addr.starts_with("dnk2")
+                                    || addr.starts_with("dnks2")
+                                {
+                                    2
+                                } else {
+                                    1
+                                },
                             });
                     }
                 }
@@ -1056,7 +962,13 @@ impl WalletStore {
                                 address: (*addr).to_string(),
                                 label,
                                 confidential_stealth,
-                                derivation_version: 1,
+                                derivation_version: if addr.starts_with("dnk2")
+                                    || addr.starts_with("dnks2")
+                                {
+                                    2
+                                } else {
+                                    1
+                                },
                             });
                     }
                 }
